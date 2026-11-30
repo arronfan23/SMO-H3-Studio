@@ -97,7 +97,7 @@ git commit -m "Restore existing studio from second launch"
 
 **文件：** `src/shared/media-components.ts`、`src/main/media-components.ts`、`src/main/app-services.ts`、`src/renderer/ComponentGate.tsx`、`src/renderer/SpeechForm.tsx`、`src/renderer/ImageForm.tsx`、`tests/unit/media-components.test.ts`、`tests/unit/image-form.test.tsx`、`tests/unit/speech-form.test.tsx`、`tests/unit/studio.test.tsx`
 
-- [ ] **步骤 1：编写恢复失败测试**
+- [x] **步骤 1：编写恢复失败测试**
 
 使用当前测试的 `makeManifest`、`makeService` 和临时目录，在 `dataDirectory/components/speech/models` 写入与清单一致的文件。新增测试至少覆盖：
 
@@ -109,13 +109,13 @@ expect(download).not.toHaveBeenCalled();
 
 图像使用 `dataDirectory/models/diffusion_models` 及清单目标根目录，断言 `inspectImageRuntime` 只调用一次。删除任一文件或改变文件大小后恢复为 `missing`；`inspectImageRuntime` 返回缺失节点时为 `failed`；恢复过程状态为 `checking`；并发两次 `restore(id)` 只执行一次文件校验；`install` 会使旧恢复结果失效。
 
-- [ ] **步骤 2：运行测试确认恢复 API 不存在**
+- [x] **步骤 2：运行测试确认恢复 API 不存在**
 
 运行：`npx vitest run tests/unit/media-components.test.ts --reporter=dot`
 
 预期：FAIL，`service.restore is not a function` 或组件未恢复，而非测试数据错误。
 
-- [ ] **步骤 3：实现独立恢复任务**
+- [x] **步骤 3：实现独立恢复任务**
 
 公开方法：
 
@@ -147,17 +147,17 @@ void mediaComponents.restore('image').catch(() => undefined);
 
 捕获只用于防止未处理拒绝，真实状态由 `restore` 写入。
 
-- [ ] **步骤 4：实现检查态 UI 和轮询**
+- [x] **步骤 4：实现检查态 UI 和轮询**
 
 `ComponentGate` 对 `checking` 显示“正在检查语音/图像组件…”和“正在核对本地文件，无需重复下载”，禁用生成，不显示安装按钮。`SpeechForm` 与 `ImageForm` 将 `checking` 与 `installing` 一样纳入轮询，`generationDisabled` 在非 `ready` 时继续生效。
 
-- [ ] **步骤 5：运行恢复与界面测试**
+- [x] **步骤 5：运行恢复与界面测试**
 
 运行：`npx vitest run tests/unit/media-components.test.ts tests/unit/image-form.test.tsx tests/unit/speech-form.test.tsx tests/unit/studio.test.tsx --reporter=dot`
 
 预期：全部 PASS。再运行 `npm run typecheck`。
 
-- [ ] **步骤 6：提交组件恢复**
+- [x] **步骤 6：提交组件恢复**
 
 ```bash
 git add src/shared/media-components.ts src/main/media-components.ts src/main/app-services.ts src/renderer/ComponentGate.tsx src/renderer/SpeechForm.tsx src/renderer/ImageForm.tsx tests/unit/media-components.test.ts tests/unit/image-form.test.tsx tests/unit/speech-form.test.tsx tests/unit/studio.test.tsx
