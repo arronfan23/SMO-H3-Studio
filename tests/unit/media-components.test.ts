@@ -185,6 +185,30 @@ function destination(path: string, id = 'speech'): string {
   return join(dataDirectory, 'components', id, 'models', ...path.split('/'));
 }
 
+async function writeSpeechFiles(manifest: EditableManifest): Promise<void> {
+  for (const file of manifest.components.speech.files as MediaComponentFile[]) {
+    const path = destination(file.path);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, file.path === 'CustomVoice/config.json' ? firstData : secondData);
+  }
+}
+
+function addImageComponent(manifest: EditableManifest): void {
+  manifest.components.image = {
+    id: 'image',
+    target: 'comfy-models',
+    revisions: revisionsFor(SECOND_REPOSITORY),
+    files: [makeFile(IMAGE_MODEL_PATHS[0], secondData, SECOND_REPOSITORY)],
+    totalBytes: secondData.length,
+  };
+}
+
+async function writeImageFile(modelDirectory: string): Promise<void> {
+  const path = join(dirname(modelDirectory), ...IMAGE_MODEL_PATHS[0].split('/'));
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, secondData);
+}
+
 const transport: Fetch = (input, init) => {
   const original = new URL(
     typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
@@ -400,6 +424,223 @@ describe('media component manifest', () => {
 });
 
 describe('MediaComponentService', () => {
+  test('restores a complete speech component after restart without downloading', async () => {
+    const manifest = makeManifest();
+    await writeSpeechFiles(manifest);
+    const { service, download } = makeService(manifest);
+
+    await expect(service.restore('speech')).resolves.toEqual({
+      id: 'speech',
+      status: 'ready',
+      downloadedBytes: firstData.length + secondData.length,
+      totalBytes: firstData.length + secondData.length,
+      currentFile: null,
+      error: null,
+      active: false,
+    });
+    expect(download).not.toHaveBeenCalled();
+    expect(requests).toEqual([]);
+  });
+
+  test('restores image files from the current model directory and inspects once', async () => {
+    const modelDirectory = join(directory, 'current-environment', 'models', 'diffusion_models');
+    const manifest = makeManifest();
+    addImageComponent(manifest);
+    await writeImageFile(modelDirectory);
+    const inspectImageRuntime = vi.fn(async () => ({ missingNodes: [], error: null }));
+    const { service, download } = makeService(manifest, undefined, {
+      modelDirectory,
+      inspectImageRuntime,
+    });
+
+    await expect(service.restore('image')).resolves.toMatchObject({
+      status: 'ready',
+      downloadedBytes: secondData.length,
+      totalBytes: secondData.length,
+      currentFile: null,
+      error: null,
+      active: false,
+    });
+    expect(service.getState('image').status).toBe('ready');
+    expect(service.getState('image').status).toBe('ready');
+    expect(inspectImageRuntime).toHaveBeenCalledTimes(1);
+    expect(download).not.toHaveBeenCalled();
+  });
+
+  test('reports missing when a restored file is absent and can be retried explicitly', async () => {
+    const manifest = makeManifest();
+    const { service, download } = makeService(manifest);
+
+    await expect(service.restore('speech')).resolves.toMatchObject({
+      status: 'missing',
+      downloadedBytes: 0,
+      currentFile: null,
+      error: null,
+      active: false,
+    });
+    expect(download).not.toHaveBeenCalled();
+
+    await writeSpeechFiles(manifest);
+    await expect(service.restore('speech')).resolves.toMatchObject({ status: 'ready' });
+    expect(download).not.toHaveBeenCalled();
+  });
+
+  test('reports missing instead of downloading when a restored file size changes', async () => {
+    const manifest = makeManifest();
+    await writeSpeechFiles(manifest);
+    await writeFile(destination('CustomVoice/config.json'), firstData.subarray(1));
+    const { service, download } = makeService(manifest);
+
+    await expect(service.restore('speech')).resolves.toMatchObject({
+      status: 'missing',
+      downloadedBytes: 0,
+      currentFile: null,
+      error: null,
+      active: false,
+    });
+    expect(download).not.toHaveBeenCalled();
+    expect(requests).toEqual([]);
+  });
+
+  test('fails image restoration when required Qwen nodes are missing', async () => {
+    const modelDirectory = join(directory, 'current-environment', 'models', 'diffusion_models');
+    const manifest = makeManifest();
+    addImageComponent(manifest);
+    await writeImageFile(modelDirectory);
+    const { service, download } = makeService(manifest, undefined, {
+      modelDirectory,
+      inspectImageRuntime: async () => ({
+        missingNodes: ['QwenImage2_1Loader'],
+        error: 'Qwen Image 2.1 节点未安装',
+      }),
+    });
+
+    await expect(service.restore('image')).resolves.toMatchObject({
+      status: 'failed',
+      error: 'Qwen Image 2.1 节点未安装',
+      currentFile: null,
+      active: false,
+    });
+    expect(download).not.toHaveBeenCalled();
+  });
+
+  test('exposes checking synchronously and deduplicates concurrent restores', async () => {
+    const modelDirectory = join(directory, 'current-environment', 'models', 'diffusion_models');
+    const manifest = makeManifest();
+    addImageComponent(manifest);
+    await writeImageFile(modelDirectory);
+    let finishInspection!: (inspection: ImageRuntimeInspection) => void;
+    const inspection = new Promise<ImageRuntimeInspection>((resolve) => {
+      finishInspection = resolve;
+    });
+    const inspectImageRuntime = vi.fn(() => inspection);
+    const { service } = makeService(manifest, undefined, {
+      modelDirectory,
+      inspectImageRuntime,
+    });
+
+    const restoring = service.restore('image');
+    expect(service.getState('image')).toMatchObject({
+      status: 'checking',
+      downloadedBytes: 0,
+      currentFile: null,
+      error: null,
+      active: false,
+    });
+    expect(service.restore('image')).toBe(restoring);
+    expect(service.getState('image').status).toBe('checking');
+    await vi.waitFor(() => expect(inspectImageRuntime).toHaveBeenCalledTimes(1));
+    expect(inspectImageRuntime).toHaveBeenCalledTimes(1);
+
+    finishInspection({ missingNodes: [], error: null });
+    await expect(restoring).resolves.toMatchObject({ status: 'ready', active: false });
+    expect(inspectImageRuntime).toHaveBeenCalledTimes(1);
+  });
+
+  test('allows an explicit getState retry after restoration fails without looping', async () => {
+    const modelDirectory = join(directory, 'current-environment', 'models', 'diffusion_models');
+    const manifest = makeManifest();
+    addImageComponent(manifest);
+    await writeImageFile(modelDirectory);
+    const inspectImageRuntime = vi
+      .fn<() => Promise<ImageRuntimeInspection>>()
+      .mockResolvedValueOnce({
+        missingNodes: ['QwenImage2_1Loader'],
+        error: 'Qwen Image 2.1 节点未安装',
+      })
+      .mockResolvedValue({ missingNodes: [], error: null });
+    const { service } = makeService(manifest, undefined, {
+      modelDirectory,
+      inspectImageRuntime,
+    });
+
+    await expect(service.restore('image')).resolves.toMatchObject({ status: 'failed' });
+    const retry = vi.spyOn(service, 'restore');
+    expect(service.getState('image')).toMatchObject({
+      status: 'failed',
+      error: 'Qwen Image 2.1 节点未安装',
+    });
+    expect(retry).not.toHaveBeenCalled();
+    expect(service.getState('image').status).toBe('checking');
+    expect(retry).toHaveBeenCalledTimes(1);
+    await expect(service.restore('image')).resolves.toMatchObject({ status: 'ready' });
+    expect(inspectImageRuntime).toHaveBeenCalledTimes(2);
+  });
+
+  test('does not let an older restoration overwrite a newer install', async () => {
+    const modelDirectory = join(directory, 'current-environment', 'models', 'diffusion_models');
+    const manifest = makeManifest();
+    addImageComponent(manifest);
+    await writeImageFile(modelDirectory);
+    let finishRestoreInspection!: (inspection: ImageRuntimeInspection) => void;
+    const restoreInspection = new Promise<ImageRuntimeInspection>((resolve) => {
+      finishRestoreInspection = resolve;
+    });
+    const inspectImageRuntime = vi
+      .fn<() => Promise<ImageRuntimeInspection>>()
+      .mockImplementationOnce(() => restoreInspection)
+      .mockResolvedValue({ missingNodes: [], error: null });
+    const { service } = makeService(manifest, undefined, {
+      modelDirectory,
+      inspectImageRuntime,
+    });
+
+    const restoring = service.restore('image');
+    const staleRestore = expect(restoring).rejects.toThrow(/abort|cancel/i);
+    await vi.waitFor(() => expect(inspectImageRuntime).toHaveBeenCalledTimes(1));
+    const installing = service.install('image');
+    await expect(installing).resolves.toMatchObject({ status: 'ready', active: false });
+
+    finishRestoreInspection({ missingNodes: [], error: null });
+    await staleRestore;
+    expect(service.getState('image')).toMatchObject({ status: 'ready', active: false });
+  });
+
+  test('keeps a failed restoration independent from the other component', async () => {
+    const modelDirectory = join(directory, 'current-environment', 'models', 'diffusion_models');
+    const manifest = makeManifest();
+    addImageComponent(manifest);
+    await writeSpeechFiles(manifest);
+    await writeImageFile(modelDirectory);
+    const { service, download } = makeService(manifest, undefined, {
+      modelDirectory,
+      inspectImageRuntime: async () => ({
+        missingNodes: ['QwenImage2_1Loader'],
+        error: 'Qwen Image 2.1 节点未安装',
+      }),
+    });
+
+    const [speech, image] = await Promise.all([
+      service.restore('speech'),
+      service.restore('image'),
+    ]);
+
+    expect(speech).toMatchObject({ status: 'ready', active: false });
+    expect(image).toMatchObject({ status: 'failed', active: false });
+    expect(service.getState('speech').status).toBe('ready');
+    expect(download).not.toHaveBeenCalled();
+  });
+
   test('installs image files beneath the current ComfyUI model root', async () => {
     const modelDirectory = join(directory, 'current-environment', 'models', 'diffusion_models');
     const imagePath = IMAGE_MODEL_PATHS[0];

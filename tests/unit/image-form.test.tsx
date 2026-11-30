@@ -917,6 +917,24 @@ describe('图像工作区', () => {
     expect(screen.getByRole('button', { name: '生成视频' })).toBeEnabled();
   });
 
+  test('图像组件检查时轮询、隐藏安装入口并禁用生成', async () => {
+    smo.components.getState.mockImplementation(async (id: MediaComponentId) =>
+      componentState(id, id === 'image'
+        ? { status: 'checking', downloadedBytes: 0, active: false }
+        : {}),
+    );
+    const { panel } = await renderImage();
+
+    expect(await panel.findByText('正在检查图像组件…')).toBeInTheDocument();
+    expect(panel.getByText('正在核对本地文件，无需重复下载')).toBeInTheDocument();
+    expect(panel.queryByRole('button', { name: '安装图像组件' })).not.toBeInTheDocument();
+    expect(panel.getByRole('button', { name: '生成图像' })).toBeDisabled();
+    await waitFor(() =>
+      expect(smo.components.getState.mock.calls.filter(([id]) => id === 'image').length)
+        .toBeGreaterThanOrEqual(2),
+    );
+  });
+
   test('图像组件安装显示进度并在 ready 后恢复生成', async () => {
     const installGate = deferred<void>();
     let imageState = componentState('image', {

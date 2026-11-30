@@ -195,7 +195,10 @@ export function ImageForm({
   }, [interactionActive, refreshComponent]);
 
   useEffect(() => {
-    if (!interactionActive || component?.status !== 'installing') {
+    if (
+      !interactionActive ||
+      (component?.status !== 'checking' && component?.status !== 'installing')
+    ) {
       return;
     }
     let current = true;

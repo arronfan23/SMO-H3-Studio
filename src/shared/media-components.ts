@@ -2,7 +2,7 @@ export type MediaComponentId = 'speech' | 'image';
 
 export interface MediaComponentState {
   id: MediaComponentId;
-  status: 'missing' | 'installing' | 'ready' | 'failed';
+  status: 'checking' | 'missing' | 'installing' | 'ready' | 'failed';
   downloadedBytes: number;
   totalBytes: number;
   currentFile: string | null;

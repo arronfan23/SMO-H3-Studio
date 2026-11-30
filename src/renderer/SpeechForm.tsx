@@ -117,7 +117,7 @@ export function SpeechForm({
   }, [refreshComponent]);
 
   useEffect(() => {
-    if (component?.status !== 'installing') {
+    if (component?.status !== 'checking' && component?.status !== 'installing') {
       return;
     }
     let current = true;

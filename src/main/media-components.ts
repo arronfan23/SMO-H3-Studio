@@ -1,5 +1,5 @@
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { z } from 'zod';
 import defaultManifest from '../../resources/environment/media-components.json';
 import type {
@@ -262,6 +262,12 @@ interface InstallFlight {
   controller: AbortController;
 }
 
+interface RestoreFlight {
+  controller: AbortController;
+  generation: number;
+  promise?: Promise<MediaComponentState>;
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -285,6 +291,13 @@ export class MediaComponentService {
   private readonly manifest: ParsedMediaComponentManifest;
   private readonly states: Record<MediaComponentId, MediaComponentState>;
   private readonly flights = new Map<MediaComponentId, InstallFlight>();
+  private readonly restoreFlights = new Map<MediaComponentId, RestoreFlight>();
+  private readonly restoreFailures = new Set<MediaComponentId>();
+  private readonly observedRestoreFailures = new Set<MediaComponentId>();
+  private readonly generations: Record<MediaComponentId, number> = {
+    speech: 0,
+    image: 0,
+  };
   private readyModelDirectory: string | undefined;
 
   constructor(private readonly options: MediaComponentServiceOptions) {
@@ -318,7 +331,78 @@ export class MediaComponentService {
         });
       }
     }
-    return { ...this.states[id] };
+    const snapshot = this.snapshot(id);
+    if (
+      snapshot.status === 'failed' &&
+      this.restoreFailures.has(id) &&
+      !this.restoreFlights.has(id) &&
+      !this.flights.has(id)
+    ) {
+      if (this.observedRestoreFailures.has(id)) {
+        void this.restore(id).catch(() => undefined);
+        return this.snapshot(id);
+      }
+      // Let the UI render the real failure and stop polling. A later explicit
+      // read starts one retry, whose checking state resumes polling.
+      this.observedRestoreFailures.add(id);
+    }
+    return snapshot;
+  }
+
+  restore(id: MediaComponentId): Promise<MediaComponentState> {
+    if (this.flights.has(id)) {
+      return Promise.resolve(this.getState(id));
+    }
+    const existing = this.restoreFlights.get(id);
+    if (existing) return existing.promise!;
+
+    const flight: RestoreFlight = {
+      controller: new AbortController(),
+      generation: ++this.generations[id],
+    };
+    this.restoreFlights.set(id, flight);
+    this.restoreFailures.delete(id);
+    this.observedRestoreFailures.delete(id);
+    if (id === 'image') this.readyModelDirectory = undefined;
+    this.setState(id, {
+      status: 'checking',
+      downloadedBytes: 0,
+      currentFile: null,
+      error: null,
+      active: false,
+    });
+
+    flight.promise = Promise.resolve()
+      .then(() => {
+        const component = this.manifest.components[id];
+        if (!component) {
+          throw new Error(`Media component ${id} is unavailable in the manifest`);
+        }
+        return this.runRestore(component, flight);
+      })
+      .catch((error: unknown) => {
+        if (
+          this.restoreFlights.get(id) !== flight ||
+          this.generations[id] !== flight.generation ||
+          flight.controller.signal.aborted
+        ) {
+          throw error;
+        }
+        if (id === 'image') this.readyModelDirectory = undefined;
+        this.restoreFailures.add(id);
+        this.observedRestoreFailures.delete(id);
+        this.setState(id, {
+          status: 'failed',
+          currentFile: null,
+          error: errorMessage(error),
+          active: false,
+        });
+        return this.snapshot(id);
+      })
+      .finally(() => {
+        if (this.restoreFlights.get(id) === flight) this.restoreFlights.delete(id);
+      });
+    return flight.promise;
   }
 
   install(id: MediaComponentId): Promise<MediaComponentState> {
@@ -330,6 +414,7 @@ export class MediaComponentService {
       return Promise.reject(new Error(`Media component ${id} is unavailable in the manifest`));
     }
 
+    this.invalidateRestore(id, `Media component ${id} restoration cancelled by install`);
     const flight = { controller: new AbortController() };
     this.flights.set(id, flight);
     if (id === 'image') this.readyModelDirectory = undefined;
@@ -366,12 +451,36 @@ export class MediaComponentService {
   }
 
   cancel(id: MediaComponentId): void {
+    const restoring = this.restoreFlights.has(id);
+    this.invalidateRestore(id, `Media component ${id} restoration cancelled`);
+    if (restoring) {
+      this.setState(id, {
+        status: 'missing',
+        downloadedBytes: 0,
+        currentFile: null,
+        error: null,
+        active: false,
+      });
+    }
     const flight = this.flights.get(id);
     flight?.controller.abort(new Error(`Media component ${id} installation cancelled`));
   }
 
+  private invalidateRestore(id: MediaComponentId, reason: string): void {
+    this.generations[id] += 1;
+    this.restoreFailures.delete(id);
+    this.observedRestoreFailures.delete(id);
+    const flight = this.restoreFlights.get(id);
+    this.restoreFlights.delete(id);
+    flight?.controller.abort(new Error(reason));
+  }
+
   private setState(id: MediaComponentId, state: Partial<MediaComponentState>): void {
     this.states[id] = { ...this.states[id], ...state, id };
+  }
+
+  private snapshot(id: MediaComponentId): MediaComponentState {
+    return { ...this.states[id] };
   }
 
   private currentModelDirectory(): string | undefined {
@@ -436,6 +545,56 @@ export class MediaComponentService {
       throw new Error(`Media component path escapes its installation directory: ${file.path}`);
     }
     return destination;
+  }
+
+  private async runRestore(
+    component: TargetedMediaComponentDefinition,
+    flight: RestoreFlight,
+  ): Promise<MediaComponentState> {
+    const { id, files, totalBytes } = component;
+    const { signal } = flight.controller;
+    const modelDirectory = this.requireInstallModelDirectory(component);
+    const missing = (): MediaComponentState => {
+      this.setState(id, {
+        status: 'missing',
+        downloadedBytes: 0,
+        currentFile: null,
+        error: null,
+        active: false,
+      });
+      return this.snapshot(id);
+    };
+
+    for (const file of files) {
+      signal.throwIfAborted();
+      const destination = this.destination(component, file, modelDirectory);
+      let details;
+      try {
+        details = await stat(destination);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') return missing();
+        throw error;
+      }
+      signal.throwIfAborted();
+      if (!details.isFile() || details.size !== file.size) return missing();
+    }
+
+    signal.throwIfAborted();
+    await this.inspectRuntime(component, signal);
+    if (component.id === 'image') {
+      this.readyModelDirectory = modelDirectory
+        ? this.modelDirectoryKey(modelDirectory)
+        : undefined;
+    }
+    this.setState(id, {
+      status: 'ready',
+      downloadedBytes: totalBytes,
+      currentFile: null,
+      error: null,
+      active: false,
+    });
+    return this.getState(id);
   }
 
   private async runInstall(

@@ -654,6 +654,25 @@ describe('语音工作区', () => {
     expect(screen.queryByRole('heading', { name: '还没有数字模特' })).not.toBeInTheDocument();
   });
 
+  test('语音组件检查时轮询、隐藏安装入口并禁用生成', async () => {
+    smo.components.getState.mockImplementation(async (id: MediaComponentId) =>
+      componentState(
+        id === 'speech' ? { status: 'checking', downloadedBytes: 0, active: false } : {},
+        id,
+      ),
+    );
+    await renderSpeech();
+
+    expect(await screen.findByText('正在检查语音组件…')).toBeInTheDocument();
+    expect(screen.getByText('正在核对本地文件，无需重复下载')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '安装语音组件' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '生成语音' })).toBeDisabled();
+    await waitFor(() =>
+      expect(smo.components.getState.mock.calls.filter(([id]) => id === 'speech').length)
+        .toBeGreaterThanOrEqual(2),
+    );
+  });
+
   test('语音组件安装显示实时进度并可取消', async () => {
     let state = componentState({
       status: 'missing',
@@ -712,6 +731,11 @@ describe('语音工作区', () => {
     await renderSpeech();
 
     expect(await screen.findByRole('alert')).toHaveTextContent('磁盘空间不足');
+    fireEvent.click(screen.getByRole('button', { name: '重试检查' }));
+    await waitFor(() =>
+      expect(smo.components.getState.mock.calls.filter(([id]) => id === 'speech').length)
+        .toBeGreaterThanOrEqual(2),
+    );
     fireEvent.click(screen.getByRole('button', { name: '重试安装' }));
 
     await waitFor(() => expect(smo.components.install).toHaveBeenCalledWith('speech'));

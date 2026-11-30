@@ -710,6 +710,8 @@ export async function createAppServices(
       inspectImageRuntime: async () =>
         inspectImageRuntime(await comfy!.objectInfo()),
     });
+    void mediaComponents.restore('speech').catch(() => undefined);
+    void mediaComponents.restore('image').catch(() => undefined);
     const startImageGeneration = createImageGenerationHandler({
       store,
       comfy,

@@ -78,6 +78,21 @@ export function ComponentGate({
     );
   }
 
+  if (state.status === 'checking') {
+    return (
+      <section className="component-gate" aria-label={`${name}状态`} aria-busy="true">
+        <div className="component-gate-copy">
+          <RotateCcw size={18} aria-hidden="true" />
+          <div>
+            <strong>正在检查{name}…</strong>
+            <p>正在核对本地文件，无需重复下载</p>
+          </div>
+        </div>
+        {error && <p className="form-error" role="alert">{error}</p>}
+      </section>
+    );
+  }
+
   if (state.status === 'installing') {
     const hasTotal = state.totalBytes > 0;
     const percentage = hasTotal
@@ -142,6 +157,17 @@ export function ComponentGate({
         <p className="component-hint">当前有生成任务，完成后才能安装。</p>
       )}
       <div className="component-gate-actions">
+        {state.status === 'failed' && (
+          <button
+            className="button button-secondary"
+            type="button"
+            disabled={operation !== null}
+            onClick={() => void retry(id)}
+          >
+            <RotateCcw size={16} aria-hidden="true" />
+            重试检查
+          </button>
+        )}
         <button
           className="button button-secondary"
           type="button"
