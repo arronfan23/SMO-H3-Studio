@@ -144,7 +144,7 @@ export function ComponentGate({
       <div className="component-gate-copy">
         <Download size={18} aria-hidden="true" />
         <div>
-          <strong>{state.status === 'failed' ? `${name}安装失败` : `需要安装${name}`}</strong>
+          <strong>{state.status === 'failed' ? `${name}检查或安装失败` : `需要安装${name}`}</strong>
           <p>
             {state.totalBytes > 0
               ? `下载大小：${formatBytes(state.totalBytes)}`

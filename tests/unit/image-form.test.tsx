@@ -946,6 +946,7 @@ describe('图像工作区', () => {
     );
     const { panel } = await renderImage();
 
+    expect(await panel.findByText('图像组件检查或安装失败')).toBeInTheDocument();
     expect(await panel.findByRole('alert')).toHaveTextContent('Qwen 节点缺失');
     fireEvent.click(panel.getByRole('button', { name: '重试检查' }));
 

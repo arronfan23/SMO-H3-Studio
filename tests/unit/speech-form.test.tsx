@@ -736,6 +736,7 @@ describe('语音工作区', () => {
     );
     await renderSpeech();
 
+    expect(await screen.findByText('语音组件检查或安装失败')).toBeInTheDocument();
     expect(await screen.findByRole('alert')).toHaveTextContent('磁盘空间不足');
     fireEvent.click(screen.getByRole('button', { name: '重试检查' }));
     await waitFor(() => expect(smo.components.restore).toHaveBeenCalledWith('speech'));

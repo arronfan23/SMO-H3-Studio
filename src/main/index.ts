@@ -145,7 +145,10 @@ if (!app.requestSingleInstanceLock()) {
         }
       });
     })
-    .catch(reportRendererLoadFailure);
+    .catch((error: unknown) => {
+      reportRendererLoadFailure(error);
+      app.quit();
+    });
 
   app.on('window-all-closed', () => {
     trayController?.handleWindowAllClosed();

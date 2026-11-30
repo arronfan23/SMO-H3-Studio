@@ -90,10 +90,16 @@ type AppListener = (event: AppEvent) => void;
 
 function createMainProcessHarness({
   hasSingleInstanceLock = true,
+  acquireSingleInstanceLock,
+  onQuit,
+  bootstrapFailure,
   beforeRegisterIpc,
   afterCreateWindow,
 }: {
   hasSingleInstanceLock?: boolean;
+  acquireSingleInstanceLock?: () => boolean;
+  onQuit?: () => void;
+  bootstrapFailure?: Error;
   beforeRegisterIpc?: Promise<void>;
   afterCreateWindow?: Promise<void>;
 } = {}) {
@@ -141,7 +147,7 @@ function createMainProcessHarness({
     isPackaged: false,
     requestSingleInstanceLock: vi.fn(() => {
       startupOrder.push('requestSingleInstanceLock');
-      return hasSingleInstanceLock;
+      return acquireSingleInstanceLock?.() ?? hasSingleInstanceLock;
     }),
     whenReady: vi.fn(() => {
       startupOrder.push('whenReady');
@@ -153,6 +159,7 @@ function createMainProcessHarness({
     }),
     quit: vi.fn(() => {
       sequence.push('quit');
+      onQuit?.();
       emitBeforeQuit();
     }),
   };
@@ -178,6 +185,9 @@ function createMainProcessHarness({
   const bootstrapApplication = vi.fn(
     async ({ createMainWindow }: { createMainWindow: () => Promise<void> }) => {
       startupOrder.push('bootstrap');
+      if (bootstrapFailure) {
+        throw bootstrapFailure;
+      }
       await beforeRegisterIpc;
       startupOrder.push('registerIpc');
       await createMainWindow();
@@ -186,6 +196,7 @@ function createMainProcessHarness({
     },
   );
   const registerPrivilegedMediaScheme = vi.fn();
+  const showErrorBox = vi.fn();
   const loadRenderer = vi.fn(async () => {
     startupOrder.push('loadRenderer');
   });
@@ -193,7 +204,7 @@ function createMainProcessHarness({
   vi.doMock('electron', () => ({
     app,
     BrowserWindow: BrowserWindowMock,
-    dialog: { showErrorBox: vi.fn() },
+    dialog: { showErrorBox },
     Menu: { buildFromTemplate: vi.fn(() => ({})) },
     protocol: {},
     Tray: TrayMock,
@@ -229,6 +240,7 @@ function createMainProcessHarness({
     trays,
     bootstrapApplication,
     registerPrivilegedMediaScheme,
+    showErrorBox,
     loadRenderer,
     loadIndex: () => import('../../src/main/index'),
     cleanup: () => {
@@ -441,6 +453,50 @@ describe('tray lifecycle', () => {
 });
 
 describe('main process single instance and quit wiring', () => {
+  test('releases the startup lock after bootstrap failure and can restart successfully', async () => {
+    let lockHeld = false;
+    const acquireSingleInstanceLock = () => {
+      if (lockHeld) {
+        return false;
+      }
+      lockHeld = true;
+      return true;
+    };
+    const first = createMainProcessHarness({
+      acquireSingleInstanceLock,
+      onQuit: () => {
+        lockHeld = false;
+      },
+      bootstrapFailure: new Error('injected bootstrap failure'),
+    });
+
+    try {
+      await first.loadIndex();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(first.showErrorBox).toHaveBeenCalledTimes(1);
+      expect(first.app.quit).toHaveBeenCalledTimes(1);
+      expect(first.close).not.toHaveBeenCalled();
+      expect(first.trays).toHaveLength(0);
+      expect(lockHeld).toBe(false);
+
+      const restarted = createMainProcessHarness({ acquireSingleInstanceLock });
+      try {
+        await restarted.loadIndex();
+        await vi.waitFor(() => expect(restarted.trays).toHaveLength(1));
+
+        expect(restarted.app.requestSingleInstanceLock).toHaveBeenCalledTimes(1);
+        expect(restarted.bootstrapApplication).toHaveBeenCalledTimes(1);
+        expect(restarted.app.quit).not.toHaveBeenCalled();
+        expect(restarted.showErrorBox).not.toHaveBeenCalled();
+      } finally {
+        restarted.cleanup();
+      }
+    } finally {
+      first.cleanup();
+    }
+  });
+
   test('quits a secondary process without bootstrapping windows or tray', async () => {
     const harness = createMainProcessHarness({ hasSingleInstanceLock: false });
 
