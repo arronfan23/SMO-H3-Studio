@@ -168,11 +168,11 @@ git commit -m "Restore installed media components on startup"
 
 **文件：** `tests/e2e/package.spec.ts`、`src/renderer/ReleaseNotesDialog.tsx`、`tests/unit/release-notes-dialog.test.tsx`、`package.json`、`package-lock.json`、`release/SMO.H3-Studio-Setup-0.6.4.exe`、`release/SMO.H3-Studio-0.6.4.exe`、`release/SHA256SUMS-0.6.4.txt`
 
-- [ ] **步骤 1：增加真实安装包恢复场景**
+- [x] **步骤 1：增加真实安装包恢复场景**
 
 在打包测试中使用独立临时数据目录启动应用，再尝试启动第二个同目录实例。断言主应用服务、窗口数不增加，第二次启动只唤醒已有窗口。组件恢复使用任务 2 的真实临时文件测试作为自动验收；覆盖安装后再用本机现有语音和图像文件连续启动两次，确认均显示已就绪且没有新增下载。
 
-- [ ] **步骤 2：运行完整验证**
+- [x] **步骤 2：运行完整验证**
 
 先为 `0.6.4` 专属发行说明添加失败测试，再实现单实例唤醒和组件免重复安装文案；保留 `0.6.3` 与 `0.6.0` 既有说明。
 
@@ -184,7 +184,7 @@ git commit -m "Restore installed media components on startup"
 
 预期：全部通过。
 
-- [ ] **步骤 3：构建并验证 0.6.4**
+- [x] **步骤 3：构建并验证 0.6.4**
 
 运行：`npm version 0.6.4 --no-git-tag-version`
 
