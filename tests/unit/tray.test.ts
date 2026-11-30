@@ -85,6 +85,159 @@ function createHarness({ onQuit = vi.fn() }: { onQuit?: () => void } = {}) {
   };
 }
 
+type AppEvent = { preventDefault(): void };
+type AppListener = (event: AppEvent) => void;
+
+function createMainProcessHarness({
+  hasSingleInstanceLock = true,
+  beforeCreateWindow,
+  afterCreateWindow,
+}: {
+  hasSingleInstanceLock?: boolean;
+  beforeCreateWindow?: Promise<void>;
+  afterCreateWindow?: Promise<void>;
+} = {}) {
+  vi.resetModules();
+  const listeners = new Map<string, AppListener[]>();
+  const sequence: string[] = [];
+  const startupOrder: string[] = [];
+  const beforeQuitEvents: Array<{
+    preventDefault: ReturnType<typeof vi.fn>;
+  }> = [];
+  const emitBeforeQuit = () => {
+    let prevented = false;
+    const event = {
+      preventDefault: vi.fn(() => {
+        prevented = true;
+      }),
+    };
+    beforeQuitEvents.push(event);
+    for (const listener of listeners.get('before-quit') ?? []) {
+      listener(event);
+    }
+    if (!prevented) sequence.push('default-exit');
+    return event;
+  };
+  const emitSecondInstance = () => {
+    const event = { preventDefault: vi.fn() };
+    for (const listener of listeners.get('second-instance') ?? []) {
+      listener(event);
+    }
+    return event;
+  };
+  const closing = createDeferred<void>();
+  const failedClose = createDeferred<void>();
+  const close = vi
+    .fn()
+    .mockImplementationOnce(() => {
+      sequence.push('close:start');
+      return failedClose.promise;
+    })
+    .mockImplementationOnce(() => {
+      sequence.push('close:retry:start');
+      return closing.promise;
+    });
+  const app = {
+    isPackaged: false,
+    requestSingleInstanceLock: vi.fn(() => {
+      startupOrder.push('requestSingleInstanceLock');
+      return hasSingleInstanceLock;
+    }),
+    whenReady: vi.fn(() => {
+      startupOrder.push('whenReady');
+      return Promise.resolve();
+    }),
+    on: vi.fn((event: string, listener: AppListener) => {
+      startupOrder.push(`on:${event}`);
+      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
+    }),
+    quit: vi.fn(() => {
+      sequence.push('quit');
+      emitBeforeQuit();
+    }),
+  };
+  const allWindows: WindowStub[] = [];
+  class BrowserWindowMock {
+    static getAllWindows = vi.fn(() => allWindows);
+
+    constructor() {
+      Object.assign(this, createWindowStub());
+      allWindows.push(this as unknown as WindowStub);
+    }
+  }
+  const trays: unknown[] = [];
+  class TrayMock {
+    on = vi.fn();
+    setContextMenu = vi.fn();
+    setToolTip = vi.fn();
+
+    constructor() {
+      trays.push(this);
+    }
+  }
+  const bootstrapApplication = vi.fn(
+    async ({ createMainWindow }: { createMainWindow: () => Promise<void> }) => {
+      startupOrder.push('bootstrap');
+      await beforeCreateWindow;
+      await createMainWindow();
+      await afterCreateWindow;
+      return { close };
+    },
+  );
+  const registerPrivilegedMediaScheme = vi.fn();
+
+  vi.doMock('electron', () => ({
+    app,
+    BrowserWindow: BrowserWindowMock,
+    dialog: { showErrorBox: vi.fn() },
+    Menu: { buildFromTemplate: vi.fn(() => ({})) },
+    protocol: {},
+    Tray: TrayMock,
+  }));
+  vi.doMock('../../src/main/bootstrap', () => ({ bootstrapApplication }));
+  vi.doMock('../../src/main/media', () => ({
+    registerPrivilegedMediaScheme,
+  }));
+  vi.doMock('../../src/main/renderer', () => ({
+    createRendererLoadFailureMessage: vi.fn(() => 'renderer failed'),
+    loadRenderer: vi.fn(async () => undefined),
+    selectRendererTarget: vi.fn(() => ({})),
+  }));
+  vi.doMock('../../src/main/window-options', () => ({
+    createWindowOptions: vi.fn(() => ({ icon: 'smo.ico' })),
+  }));
+  vi.doMock('../../src/main/window-controls', () => ({
+    registerWindowControls: vi.fn(),
+  }));
+
+  return {
+    app,
+    listeners,
+    sequence,
+    startupOrder,
+    beforeQuitEvents,
+    emitBeforeQuit,
+    emitSecondInstance,
+    closing,
+    failedClose,
+    close,
+    allWindows,
+    trays,
+    bootstrapApplication,
+    registerPrivilegedMediaScheme,
+    loadIndex: () => import('../../src/main/index'),
+    cleanup: () => {
+      vi.doUnmock('electron');
+      vi.doUnmock('../../src/main/bootstrap');
+      vi.doUnmock('../../src/main/media');
+      vi.doUnmock('../../src/main/renderer');
+      vi.doUnmock('../../src/main/window-options');
+      vi.doUnmock('../../src/main/window-controls');
+      vi.resetModules();
+    },
+  };
+}
+
 describe('tray lifecycle', () => {
   test('closing the window hides it without quitting or stopping services', () => {
     const { window, onQuit, createWindow } = createHarness();
@@ -282,107 +435,126 @@ describe('tray lifecycle', () => {
 
 });
 
-describe('main process quit wiring', () => {
-  test('index before-quit prevents repeated exits and permits only the post-cleanup internal quit', async () => {
-    vi.resetModules();
-    const listeners = new Map<
-      string,
-      Array<(event: { preventDefault(): void }) => void>
-    >();
-    const sequence: string[] = [];
-    const beforeQuitEvents: Array<{
-      preventDefault: ReturnType<typeof vi.fn>;
-    }> = [];
-    const emitBeforeQuit = () => {
-      let prevented = false;
-      const event = {
-        preventDefault: vi.fn(() => {
-          prevented = true;
-        }),
-      };
-      beforeQuitEvents.push(event);
-      for (const listener of listeners.get('before-quit') ?? []) {
-        listener(event);
-      }
-      if (!prevented) sequence.push('default-exit');
-      return event;
-    };
-    const closing = createDeferred<void>();
-    const failedClose = createDeferred<void>();
-    const close = vi
-      .fn()
-      .mockImplementationOnce(() => {
-        sequence.push('close:start');
-        return failedClose.promise;
-      })
-      .mockImplementationOnce(() => {
-        sequence.push('close:retry:start');
-        return closing.promise;
-      });
-    const app = {
-      isPackaged: false,
-      whenReady: vi.fn(() => Promise.resolve()),
-      on: vi.fn(
-        (
-          event: string,
-          listener: (event: { preventDefault(): void }) => void,
-        ) => {
-          listeners.set(event, [...(listeners.get(event) ?? []), listener]);
-        },
-      ),
-      quit: vi.fn(() => {
-        sequence.push('quit');
-        emitBeforeQuit();
-      }),
-    };
-    const allWindows: unknown[] = [];
-    class BrowserWindowMock {
-      static getAllWindows = vi.fn(() => allWindows);
-
-      constructor() {
-        Object.assign(this, createWindowStub());
-        allWindows.push(this);
-      }
-    }
-    class TrayMock {
-      on = vi.fn();
-      setContextMenu = vi.fn();
-      setToolTip = vi.fn();
-    }
+describe('main process single instance and quit wiring', () => {
+  test('quits a secondary process without bootstrapping windows or tray', async () => {
+    const harness = createMainProcessHarness({ hasSingleInstanceLock: false });
 
     try {
-      vi.doMock('electron', () => ({
-        app,
-        BrowserWindow: BrowserWindowMock,
-        dialog: { showErrorBox: vi.fn() },
-        Menu: { buildFromTemplate: vi.fn(() => ({})) },
-        protocol: {},
-        Tray: TrayMock,
-      }));
-      vi.doMock('../../src/main/bootstrap', () => ({
-        bootstrapApplication: vi.fn(
-          async ({ createMainWindow }: { createMainWindow: () => Promise<void> }) => {
-            await createMainWindow();
-            return { close };
-          },
-        ),
-      }));
-      vi.doMock('../../src/main/media', () => ({
-        registerPrivilegedMediaScheme: vi.fn(),
-      }));
-      vi.doMock('../../src/main/renderer', () => ({
-        createRendererLoadFailureMessage: vi.fn(() => 'renderer failed'),
-        loadRenderer: vi.fn(async () => undefined),
-        selectRendererTarget: vi.fn(() => ({})),
-      }));
-      vi.doMock('../../src/main/window-options', () => ({
-        createWindowOptions: vi.fn(() => ({ icon: 'smo.ico' })),
-      }));
-      vi.doMock('../../src/main/window-controls', () => ({
-        registerWindowControls: vi.fn(),
-      }));
+      await harness.loadIndex();
+      await new Promise<void>((resolve) => setImmediate(resolve));
 
-      await import('../../src/main/index');
+      expect(harness.app.requestSingleInstanceLock).toHaveBeenCalledTimes(1);
+      expect(harness.app.quit).toHaveBeenCalledTimes(1);
+      expect(harness.app.whenReady).not.toHaveBeenCalled();
+      expect(harness.app.on).not.toHaveBeenCalled();
+      expect(harness.bootstrapApplication).not.toHaveBeenCalled();
+      expect(harness.registerPrivilegedMediaScheme).not.toHaveBeenCalled();
+      expect(harness.trays).toHaveLength(0);
+      expect(harness.allWindows).toHaveLength(0);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  test('registers second-instance before ready and restores the existing window once', async () => {
+    const harness = createMainProcessHarness();
+
+    try {
+      await harness.loadIndex();
+      await vi.waitFor(() => expect(harness.trays).toHaveLength(1));
+
+      const lockOrder = harness.startupOrder.indexOf(
+        'requestSingleInstanceLock',
+      );
+      const secondInstanceOrder = harness.startupOrder.indexOf(
+        'on:second-instance',
+      );
+      const readyOrder = harness.startupOrder.indexOf('whenReady');
+      expect(lockOrder).toBe(0);
+      expect(secondInstanceOrder).toBeGreaterThan(lockOrder);
+      expect(secondInstanceOrder).toBeLessThan(readyOrder);
+
+      harness.emitSecondInstance();
+
+      const window = harness.allWindows[0];
+      expect(window.show).toHaveBeenCalledTimes(1);
+      expect(window.focus).toHaveBeenCalledTimes(1);
+      expect(harness.bootstrapApplication).toHaveBeenCalledTimes(1);
+      expect(harness.allWindows).toHaveLength(1);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  test('shows and focuses an existing window before the tray is initialized', async () => {
+    const bootstrapFinish = createDeferred<void>();
+    const harness = createMainProcessHarness({
+      afterCreateWindow: bootstrapFinish.promise,
+    });
+
+    try {
+      await harness.loadIndex();
+      await vi.waitFor(() => expect(harness.allWindows).toHaveLength(1));
+      expect(harness.trays).toHaveLength(0);
+
+      harness.emitSecondInstance();
+
+      const window = harness.allWindows[0];
+      expect(window.show).toHaveBeenCalledTimes(1);
+      expect(window.focus).toHaveBeenCalledTimes(1);
+      expect(harness.bootstrapApplication).toHaveBeenCalledTimes(1);
+      bootstrapFinish.resolve(undefined);
+    } finally {
+      bootstrapFinish.resolve(undefined);
+      harness.cleanup();
+    }
+  });
+
+  test('shares one window and bootstrap across early consecutive wakeups', async () => {
+    const bootstrapWindow = createDeferred<void>();
+    const harness = createMainProcessHarness({
+      beforeCreateWindow: bootstrapWindow.promise,
+    });
+
+    try {
+      await harness.loadIndex();
+      await vi.waitFor(() =>
+        expect(harness.bootstrapApplication).toHaveBeenCalledTimes(1),
+      );
+      expect(harness.allWindows).toHaveLength(0);
+
+      harness.emitSecondInstance();
+      harness.emitSecondInstance();
+
+      await vi.waitFor(() => expect(harness.allWindows).toHaveLength(1));
+      bootstrapWindow.resolve(undefined);
+      await vi.waitFor(() => expect(harness.trays).toHaveLength(1));
+
+      expect(harness.allWindows).toHaveLength(1);
+      expect(harness.allWindows[0].show).toHaveBeenCalled();
+      expect(harness.allWindows[0].focus).toHaveBeenCalled();
+      expect(harness.bootstrapApplication).toHaveBeenCalledTimes(1);
+    } finally {
+      bootstrapWindow.resolve(undefined);
+      harness.cleanup();
+    }
+  });
+
+  test('index before-quit prevents repeated exits and permits only the post-cleanup internal quit', async () => {
+    const harness = createMainProcessHarness();
+    const {
+      listeners,
+      sequence,
+      beforeQuitEvents,
+      emitBeforeQuit,
+      closing,
+      failedClose,
+      close,
+      app,
+    } = harness;
+
+    try {
+      await harness.loadIndex();
       await vi.waitFor(() => {
         expect(listeners.get('before-quit')).toHaveLength(1);
       });
@@ -423,13 +595,7 @@ describe('main process quit wiring', () => {
         'default-exit',
       ]);
     } finally {
-      vi.doUnmock('electron');
-      vi.doUnmock('../../src/main/bootstrap');
-      vi.doUnmock('../../src/main/media');
-      vi.doUnmock('../../src/main/renderer');
-      vi.doUnmock('../../src/main/window-options');
-      vi.doUnmock('../../src/main/window-controls');
-      vi.resetModules();
+      harness.cleanup();
     }
   });
 });
