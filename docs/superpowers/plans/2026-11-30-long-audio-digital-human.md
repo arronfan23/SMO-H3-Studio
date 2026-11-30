@@ -30,7 +30,7 @@
 
 **文件：** `src/main/long-audio-plan.ts`、`src/main/video-assembly.ts`、`tests/unit/long-audio-plan.test.ts`、`tests/unit/video-assembly.test.ts`
 
-- [ ] **步骤 1：编写时长与合成失败测试**
+- [x] **步骤 1：编写时长与合成失败测试**
 
 ```ts
 expect(planAudio({ trimStartMs: 0, durationMs: 36_000 })).toMatchObject({
@@ -48,13 +48,13 @@ expect(planAudio({ trimStartMs: 0, durationMs: 400_000 }).segments.at(-1)).toMat
 
 同时覆盖 37、38 秒为 4 段、非末段 `tailMs=0`、小数毫秒、恰好 12 秒、短于 12 秒和非法输入。帧表达式测试要求非末段不含 `+48`，末段含 `+48`。
 
-- [ ] **步骤 2：运行计划测试确认 API 缺失**
+- [x] **步骤 2：运行计划测试确认 API 缺失**
 
 运行：`npx vitest run tests/unit/long-audio-plan.test.ts tests/unit/video-assembly.test.ts --reporter=dot`
 
 预期：FAIL，模块或 `planAudio` / `assembleLongAudioVideo` 不存在。
 
-- [ ] **步骤 3：实现纯计划与 FFmpeg 合成**
+- [x] **步骤 3：实现纯计划与 FFmpeg 合成**
 
 ```ts
 export const LONG_AUDIO_SEGMENT_MS = 12_000;
@@ -78,7 +78,7 @@ export interface LongAudioPlan {
 
 `planAudio` 返回绝对音频起点、源区间和最终时长。`assembleLongAudioVideo` 接收分段路径、原始音频路径、计划和目标路径：逐段按源时长规范化 24fps，顺序拼接，映射原始音轨，末帧定格 2 秒，使用 H.264/AAC、CRF 16 和 faststart。输出前检查所有分段存在，失败不创建完成标记。
 
-- [ ] **步骤 4：运行测试并提交**
+- [x] **步骤 4：运行测试并提交**
 
 运行：`npx vitest run tests/unit/long-audio-plan.test.ts tests/unit/video-assembly.test.ts --reporter=dot`
 
