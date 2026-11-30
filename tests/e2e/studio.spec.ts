@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
+import packageManifest from '../../package.json' with { type: 'json' };
 import { startComfyMock } from '../fixtures/mock-comfy';
 import { startLlmMock } from '../fixtures/mock-llm';
 import { writeReadyEnvironment } from '../fixtures/ready-environment';
@@ -83,7 +84,7 @@ async function launchApp(options: LaunchAppOptions): Promise<ElectronApplication
     env: {
       ...process.env,
       // Exercise the current release through the real app:getVersion IPC.
-      npm_package_version: '0.6.3',
+      npm_package_version: packageManifest.version,
       SMO_DATA_DIRECTORY: options.dataDirectory,
       SMO_OUTPUT_DIRECTORY: options.outputDirectory,
       SMO_COMFYUI_BASE_URL: options.comfyBaseUrl,
@@ -1112,8 +1113,9 @@ test.describe('SMO.H3 Studio end-to-end', () => {
       }).smo;
       return api.app.getVersion();
     });
+    expect(version).toBe(packageManifest.version);
     await expect(dialog).toContainText(`版本 ${version}`);
-    await expect(dialog).toContainText('图片与视频在输出区完整缩放');
+    await expect(dialog).toContainText('重复打开只唤醒现有托盘程序');
     await expect(dialog).not.toContainText('优化了稳定性与使用体验');
     await dialog.getByRole('button', { name: '开始使用' }).click();
     await expect(dialog).toHaveCount(0);

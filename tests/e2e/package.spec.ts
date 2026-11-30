@@ -651,6 +651,8 @@ test.describe('SMO.H3 Studio portable package', () => {
       // packaged flow must never depend on the test file dialog.
       SMO_TEST_FILE_DIALOG: JSON.stringify([avatarImagePath]),
     };
+    // Match Playwright's Electron launch sanitation before either process starts.
+    delete innerLaunchEnvironment.NODE_OPTIONS;
     app = await electron.launch({
       executablePath: innerExe,
       timeout: 60_000,
