@@ -92,6 +92,62 @@ export interface WorkExecutionState {
   queuePosition?: number;
 }
 
+export interface LongAudioSegmentPlanMetadata {
+  index: number;
+  startMs: number;
+  durationMs: number;
+  tailMs: number;
+}
+
+export interface LongAudioPlanMetadata {
+  trimStartMs: number;
+  sourceDurationMs: number;
+  finalDurationMs: number;
+  segmentCount: number;
+  segments: LongAudioSegmentPlanMetadata[];
+}
+
+export type LongAudioSegmentStatus = 'pending' | 'running' | 'done' | 'failed';
+
+export interface LongAudioSegmentMetadata {
+  index: number;
+  /** Segment timing is persisted in milliseconds, matching the audio plan. */
+  start: number;
+  duration: number;
+  tail: number;
+  status: LongAudioSegmentStatus;
+  promptId: string | null;
+  outputPath: string | null;
+  error: string | null;
+}
+
+export type LongAudioPhase =
+  | 'local-queued'
+  | 'uploading'
+  | 'backend-queued'
+  | 'executing'
+  | 'sampling'
+  | 'segment-finalizing'
+  | 'assembling'
+  | 'done'
+  | 'failed';
+
+export interface LongAudioAssemblyMetadata {
+  status: 'pending' | 'running' | 'done' | 'failed';
+  outputPath: string | null;
+  error: string | null;
+}
+
+export interface LongAudioWorkMetadata {
+  version: 1;
+  planHash: string;
+  plan: LongAudioPlanMetadata;
+  segments: LongAudioSegmentMetadata[];
+  currentSegment: number | null;
+  phase: LongAudioPhase;
+  assembly: LongAudioAssemblyMetadata;
+}
+
 export interface WorkMetadata {
   [key: string]: unknown;
   /** Sanitized request snapshot kept for retry; written when the work is queued. */
@@ -104,6 +160,8 @@ export interface WorkMetadata {
   progress?: WorkProgress;
   /** Latest execution stage snapshot for the work. */
   execution?: WorkExecutionState;
+  /** Segment and assembly state for audio works longer than twelve seconds. */
+  longAudio?: LongAudioWorkMetadata;
 }
 
 export interface Work {

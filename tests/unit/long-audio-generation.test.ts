@@ -1,0 +1,565 @@
+// @vitest-environment node
+
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, test, vi } from 'vitest';
+import type {
+  ComfyClient,
+  ComfyExecutionUpdate,
+  ComfyOutputFile,
+  ComfyProgress,
+  ComfySubmitResult,
+} from '../../src/main/comfy';
+import {
+  createGenerationHandler,
+  createRetryHandler,
+} from '../../src/main/generation';
+import { JobCoordinator, type JobEvent } from '../../src/main/jobs';
+import { MediaRegistry } from '../../src/main/media';
+import { Store } from '../../src/main/store';
+import {
+  assembleLongAudioVideo,
+  type AssembleLongAudioVideoInput,
+  type VideoAssemblyExecutor,
+} from '../../src/main/video-assembly';
+import { audioFrameExpression } from '../../src/main/long-audio-plan';
+import type {
+  LongAudioWorkMetadata,
+  VideoGenerationRequest,
+  Work,
+  WorkStatus,
+} from '../../src/shared/types';
+
+interface Deferred<T = void> {
+  promise: Promise<T>;
+  resolve: (value: T | PromiseLike<T>) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function deferred<T = void>(): Deferred<T> {
+  let resolve!: Deferred<T>['resolve'];
+  let reject!: Deferred<T>['reject'];
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+type WorkflowGraph = Record<
+  string,
+  { class_type: string; inputs: Record<string, unknown> }
+>;
+
+class SerialFakeComfy {
+  readonly uploads: Parameters<ComfyClient['uploadFile']>[0][] = [];
+  readonly submissions: WorkflowGraph[] = [];
+  readonly waits: string[] = [];
+  readonly histories: string[] = [];
+  readonly cancelRequests: string[] = [];
+  readonly operations: string[] = [];
+  readonly gates = new Map<string, Deferred<void>>();
+  readonly progressBySubmission = new Map<number, ComfyProgress[]>();
+  readonly updatesBySubmission = new Map<number, ComfyExecutionUpdate[]>();
+  failAtSubmission?: number;
+  emptyAtSubmission?: number;
+  activePrompts = 0;
+  maxActivePrompts = 0;
+
+  constructor(private readonly outputDirectory: string) {}
+
+  async uploadFile(
+    input: Parameters<ComfyClient['uploadFile']>[0],
+  ): Promise<string> {
+    this.uploads.push(input);
+    return input.kind === 'audio' ? 'uploaded/voice.mp3' : 'uploaded/avatar.png';
+  }
+
+  async submit(workflow: unknown): Promise<ComfySubmitResult> {
+    const promptId = `prompt-${this.submissions.length + 1}`;
+    this.submissions.push(structuredClone(workflow) as WorkflowGraph);
+    this.operations.push(`submit:${promptId}`);
+    return { prompt_id: promptId, number: this.submissions.length, node_errors: {} };
+  }
+
+  async waitForCompletion(
+    promptId: string,
+    onProgress?: (progress: ComfyProgress) => void,
+    onUpdate?: (update: ComfyExecutionUpdate) => void,
+  ): Promise<void> {
+    const submissionIndex = Number(promptId.slice('prompt-'.length)) - 1;
+    this.waits.push(promptId);
+    this.operations.push(`wait:${promptId}`);
+    this.activePrompts += 1;
+    this.maxActivePrompts = Math.max(this.maxActivePrompts, this.activePrompts);
+    try {
+      for (const update of this.updatesBySubmission.get(submissionIndex) ?? []) {
+        onUpdate?.(update);
+      }
+      for (const progress of this.progressBySubmission.get(submissionIndex) ?? []) {
+        onProgress?.(progress);
+      }
+      if (this.failAtSubmission === submissionIndex) {
+        throw new Error(`Execution failed at segment ${submissionIndex}`);
+      }
+      await this.gates.get(promptId)?.promise;
+    } finally {
+      this.activePrompts -= 1;
+    }
+  }
+
+  async history(promptId: string): Promise<ComfyOutputFile[]> {
+    const submissionIndex = Number(promptId.slice('prompt-'.length)) - 1;
+    this.histories.push(promptId);
+    this.operations.push(`history:${promptId}`);
+    const directory = join(this.outputDirectory, 'SMO-H3');
+    await mkdir(directory, { recursive: true });
+    const filename = `${promptId}.mp4`;
+    await writeFile(
+      join(directory, filename),
+      this.emptyAtSubmission === submissionIndex ? '' : `video-${promptId}`,
+    );
+    return [
+      {
+        nodeId: '65',
+        kind: 'gifs',
+        filename,
+        subfolder: 'SMO-H3',
+        type: 'output',
+      },
+    ];
+  }
+
+  async cancel(promptId: string): Promise<void> {
+    this.cancelRequests.push(promptId);
+    this.gates.get(promptId)?.reject(new Error('ComfyUI execution interrupted'));
+  }
+}
+
+const cleanups: Array<() => void | Promise<void>> = [];
+const workflowsDirectory = fileURLToPath(
+  new URL('../../resources/workflows/', import.meta.url),
+);
+
+async function createHarness(
+  options: {
+    durationReader?: (filePath: string) => Promise<number>;
+    ensureReady?: () => Promise<unknown>;
+    assemblyExecute?: VideoAssemblyExecutor;
+    beforeAssembly?: (input: AssembleLongAudioVideoInput) => Promise<void>;
+  } = {},
+) {
+  const directory = await mkdtemp(join(tmpdir(), 'smo-h3-long-audio-'));
+  const store = new Store(join(directory, 'studio.sqlite'));
+  const photoPath = join(directory, 'avatar.png');
+  const audioPath = join(directory, 'voice.mp3');
+  await Promise.all([
+    writeFile(photoPath, 'avatar-test-bytes'),
+    writeFile(audioPath, 'audio-test-bytes'),
+  ]);
+  const avatar = store.createAvatar({ name: 'Lin', photoPath });
+  const outputDirectory = join(directory, 'output');
+  const uploadsDirectory = join(directory, 'uploads');
+  const mediaRegistry = new MediaRegistry({
+    avatarsDirectory: join(directory, 'avatars'),
+    outputDirectory,
+  });
+  await mediaRegistry.authorizeSelectedFile(audioPath);
+  const comfy = new SerialFakeComfy(outputDirectory);
+  const events: JobEvent[] = [];
+  const jobCoordinator = new JobCoordinator({
+    onEvent: (event) => {
+      events.push(event);
+      store.updateWork(event.id, {
+        status: event.status,
+        ...(event.status === 'failed'
+          ? {
+              error:
+                event.error instanceof Error
+                  ? event.error.message
+                  : String(event.error),
+            }
+          : {}),
+      });
+    },
+  });
+  const assemblyCalls: AssembleLongAudioVideoInput[] = [];
+  const assemblyExecute: VideoAssemblyExecutor =
+    options.assemblyExecute ??
+    (async (_filePath, args) => {
+      await writeFile(args.at(-1)!, 'assembled-video');
+      return { stdout: '', stderr: '' };
+    });
+  const startGeneration = createGenerationHandler({
+    store,
+    comfy,
+    jobCoordinator,
+    workflowsDirectory,
+    outputDirectory,
+    mediaRegistry,
+    uploadsDirectory,
+    ensureReady: options.ensureReady,
+    durationReader: options.durationReader ?? (async () => 500),
+    longAudioAssembler: async (input: AssembleLongAudioVideoInput) => {
+      assemblyCalls.push(input);
+      await options.beforeAssembly?.(input);
+      await assembleLongAudioVideo(input, { execute: assemblyExecute });
+    },
+  });
+  const retryWork = createRetryHandler({ store, mediaRegistry, startGeneration });
+  const request: VideoGenerationRequest = {
+    mode: 'audio',
+    avatarId: avatar.id,
+    prompt: 'Natural lip movement and a steady camera.',
+    duration: 36,
+    seed: 99,
+    steps: 9,
+    audioPath,
+  };
+
+  cleanups.push(async () => {
+    store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  return {
+    assemblyCalls,
+    audioPath,
+    avatar,
+    comfy,
+    directory,
+    events,
+    jobCoordinator,
+    outputDirectory,
+    request,
+    retryWork,
+    startGeneration,
+    store,
+  };
+}
+
+async function waitForWork(
+  store: Store,
+  id: string,
+  status: WorkStatus,
+): Promise<Work> {
+  await vi.waitFor(
+    () => expect(store.getWork(id)?.status).toBe(status),
+    { timeout: 2_000, interval: 5 },
+  );
+  return store.getWork(id)!;
+}
+
+function longAudio(work: Work): LongAudioWorkMetadata {
+  const metadata = work.metadata?.longAudio;
+  if (metadata === undefined) {
+    throw new Error(`Work ${work.id} has no long audio metadata`);
+  }
+  return metadata as LongAudioWorkMetadata;
+}
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) {
+    await cleanup();
+  }
+});
+
+describe('long audio serial generation', () => {
+  test('submits 36 seconds as 0-12, 12-24, and 24-36 with one final tail and one done work', async () => {
+    const harness = await createHarness();
+
+    const { id } = await harness.startGeneration(harness.request);
+    const work = await waitForWork(harness.store, id, 'done');
+    const metadata = longAudio(work);
+
+    expect(harness.comfy.uploads).toHaveLength(2);
+    expect(harness.comfy.submissions).toHaveLength(3);
+    expect(harness.comfy.maxActivePrompts).toBe(1);
+    expect(harness.comfy.operations).toEqual([
+      'submit:prompt-1',
+      'wait:prompt-1',
+      'history:prompt-1',
+      'submit:prompt-2',
+      'wait:prompt-2',
+      'history:prompt-2',
+      'submit:prompt-3',
+      'wait:prompt-3',
+      'history:prompt-3',
+    ]);
+    expect(
+      harness.comfy.submissions.map((graph) => ({
+        start: graph['85'].inputs.start_index,
+        duration: graph['85'].inputs.duration,
+        expression: graph['71'].inputs.expression,
+      })),
+    ).toEqual([
+      { start: 0, duration: 12, expression: audioFrameExpression(false) },
+      { start: 12, duration: 12, expression: audioFrameExpression(false) },
+      { start: 24, duration: 12, expression: audioFrameExpression(true) },
+    ]);
+    for (const graph of harness.comfy.submissions) {
+      expect(graph['36'].inputs.image).toBe('uploaded/avatar.png');
+      expect(graph['34'].inputs.audio).toBe('uploaded/voice.mp3');
+      expect(graph['42'].inputs.prompt).toBe(harness.request.prompt);
+      expect(graph['86'].inputs.seed).toBe(harness.request.seed);
+      expect(graph['51'].inputs.steps).toBe(harness.request.steps);
+      expect(graph['65'].inputs.filename_prefix).toContain(id);
+    }
+    expect(metadata).toMatchObject({
+      version: 1,
+      currentSegment: null,
+      phase: 'done',
+      plan: { segmentCount: 3, sourceDurationMs: 36_000 },
+      assembly: { status: 'done', outputPath: work.outputPath, error: null },
+    });
+    expect(
+      metadata.segments.map(({ index, start, duration, tail, status }) => ({
+        index,
+        start,
+        duration,
+        tail,
+        status,
+      })),
+    ).toEqual([
+      { index: 0, start: 0, duration: 12_000, tail: 0, status: 'done' },
+      { index: 1, start: 12_000, duration: 12_000, tail: 0, status: 'done' },
+      { index: 2, start: 24_000, duration: 12_000, tail: 2_000, status: 'done' },
+    ]);
+    expect(metadata.planHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(harness.assemblyCalls).toHaveLength(1);
+    expect(harness.assemblyCalls[0].segmentPaths).toEqual(
+      metadata.segments.map((segment) => segment.outputPath),
+    );
+    expect(work.outputPath).toBe(
+      join(harness.outputDirectory, 'SMO-H3', id, 'final.mp4'),
+    );
+    expect(await readFile(work.outputPath!, 'utf8')).toBe('assembled-video');
+    expect(harness.store.listWorks()).toHaveLength(1);
+  });
+
+  test('keeps exactly 12 seconds on the existing single-prompt path', async () => {
+    const harness = await createHarness();
+
+    const { id } = await harness.startGeneration({
+      ...harness.request,
+      duration: 12,
+    });
+    const work = await waitForWork(harness.store, id, 'done');
+
+    expect(harness.comfy.submissions).toHaveLength(1);
+    expect(harness.assemblyCalls).toHaveLength(0);
+    expect(work.metadata?.longAudio).toBeUndefined();
+  });
+
+  test('persists aggregate progress from the current segment real frame ratio', async () => {
+    const harness = await createHarness();
+    const gate = deferred();
+    harness.comfy.gates.set('prompt-2', gate);
+    harness.comfy.updatesBySubmission.set(1, [
+      { stage: 'executing', queuePosition: 0 },
+    ]);
+    harness.comfy.progressBySubmission.set(1, [{ value: 12, max: 24 }]);
+
+    const { id } = await harness.startGeneration(harness.request);
+    await vi.waitFor(() => {
+      expect(harness.store.getWork(id)?.metadata?.progress).toEqual({
+        value: 1.5,
+        max: 3,
+      });
+    });
+    const running = harness.store.getWork(id)!;
+    expect(longAudio(running)).toMatchObject({
+      currentSegment: 1,
+      phase: 'sampling',
+    });
+    expect(running.metadata?.execution).toMatchObject({ stage: 'sampling' });
+
+    gate.resolve();
+    const work = await waitForWork(harness.store, id, 'done');
+    expect(work.metadata?.progress).toEqual({ value: 3, max: 3 });
+  });
+
+  test('plans 400 seconds as 34 segments without simulating 34 inferences', async () => {
+    const ready = deferred();
+    const harness = await createHarness({ ensureReady: () => ready.promise });
+
+    const { id } = await harness.startGeneration({
+      ...harness.request,
+      duration: 400,
+    });
+    const pending = harness.store.getWork(id)!;
+    const metadata = longAudio(pending);
+    expect(metadata.plan.segmentCount).toBe(34);
+    expect(metadata.plan.segments).toHaveLength(34);
+    expect(metadata.plan.segments.at(-1)).toMatchObject({
+      index: 33,
+      startMs: 396_000,
+      durationMs: 4_000,
+      tailMs: 2_000,
+    });
+    expect(harness.comfy.submissions).toHaveLength(0);
+
+    await harness.jobCoordinator.cancelActive();
+    ready.resolve();
+    await waitForWork(harness.store, id, 'failed');
+    expect(harness.comfy.submissions).toHaveLength(0);
+  });
+});
+
+describe('long audio resume and failures', () => {
+  test('retries only the third segment, copies the first two, and keeps old and new assets independent', async () => {
+    const harness = await createHarness();
+    harness.comfy.failAtSubmission = 2;
+
+    const original = await harness.startGeneration(harness.request);
+    const failed = await waitForWork(harness.store, original.id, 'failed');
+    const oldMetadata = longAudio(failed);
+    expect(oldMetadata.segments.map((segment) => segment.status)).toEqual([
+      'done',
+      'done',
+      'failed',
+    ]);
+    harness.comfy.failAtSubmission = undefined;
+
+    const retry = await harness.retryWork(original.id);
+    const retried = await waitForWork(harness.store, retry.id, 'done');
+    const newMetadata = longAudio(retried);
+
+    expect(harness.comfy.submissions).toHaveLength(4);
+    expect(harness.comfy.submissions[3]['85'].inputs).toMatchObject({
+      start_index: 24,
+      duration: 12,
+    });
+    expect(newMetadata.segments[0].outputPath).not.toBe(
+      oldMetadata.segments[0].outputPath,
+    );
+    expect(newMetadata.segments[1].outputPath).not.toBe(
+      oldMetadata.segments[1].outputPath,
+    );
+    expect(newMetadata.segments[0].outputPath).toContain(retry.id);
+    expect(newMetadata.segments[1].outputPath).toContain(retry.id);
+    expect(await readFile(newMetadata.segments[0].outputPath!, 'utf8')).toBe(
+      'video-prompt-1',
+    );
+    expect(await readFile(newMetadata.segments[1].outputPath!, 'utf8')).toBe(
+      'video-prompt-2',
+    );
+
+    await rm(join(harness.outputDirectory, 'SMO-H3', original.id), {
+      recursive: true,
+      force: true,
+    });
+    expect(await readFile(newMetadata.segments[0].outputPath!, 'utf8')).toBe(
+      'video-prompt-1',
+    );
+    expect(await readFile(retried.outputPath!, 'utf8')).toBe('assembled-video');
+  });
+
+  test('does not reuse completed segments when request parameters change', async () => {
+    const harness = await createHarness();
+    harness.comfy.failAtSubmission = 2;
+    const original = await harness.startGeneration(harness.request);
+    const failed = await waitForWork(harness.store, original.id, 'failed');
+    const metadata = failed.metadata!;
+    if (metadata.request?.mode !== 'audio') {
+      throw new Error('Expected audio request metadata');
+    }
+    metadata.request = {
+      ...metadata.request,
+      seed: metadata.request.seed + 1,
+    };
+    harness.store.updateWork(original.id, { metadata });
+    harness.comfy.failAtSubmission = undefined;
+
+    const retry = await harness.retryWork(original.id);
+    await waitForWork(harness.store, retry.id, 'done');
+
+    expect(harness.comfy.submissions).toHaveLength(6);
+    expect(
+      harness.comfy.submissions.slice(3).map((graph) => graph['86'].inputs.seed),
+    ).toEqual([100, 100, 100]);
+  });
+
+  test('cancels only the active segment, starts no later segment, and releases the parent lock', async () => {
+    const harness = await createHarness();
+    const gate = deferred();
+    harness.comfy.gates.set('prompt-2', gate);
+
+    const { id } = await harness.startGeneration(harness.request);
+    await vi.waitFor(() => expect(harness.comfy.waits).toEqual([
+      'prompt-1',
+      'prompt-2',
+    ]));
+    await expect(
+      harness.startGeneration({ ...harness.request, duration: 6 }),
+    ).rejects.toThrow(/already running/i);
+
+    await harness.jobCoordinator.cancelActive();
+    const work = await waitForWork(harness.store, id, 'failed');
+
+    expect(harness.comfy.cancelRequests).toEqual(['prompt-2']);
+    expect(harness.comfy.submissions).toHaveLength(2);
+    expect(work.error).toBe('Generation cancelled');
+    expect(longAudio(work).segments.map((segment) => segment.status)).toEqual([
+      'done',
+      'failed',
+      'pending',
+    ]);
+    await vi.waitFor(() => expect(harness.jobCoordinator.activeCount).toBe(0));
+  });
+
+  test('rejects a damaged segment output without submitting the next segment', async () => {
+    const harness = await createHarness();
+    harness.comfy.emptyAtSubmission = 1;
+
+    const { id } = await harness.startGeneration(harness.request);
+    const work = await waitForWork(harness.store, id, 'failed');
+
+    expect(work.outputPath).toBeNull();
+    expect(work.error).toMatch(/empty|damaged|output/i);
+    expect(harness.comfy.submissions).toHaveLength(2);
+    expect(harness.assemblyCalls).toHaveLength(0);
+    expect(longAudio(work).segments[1].status).toBe('failed');
+  });
+
+  test('does not finish when a segment is missing at assembly', async () => {
+    const harness = await createHarness({
+      beforeAssembly: async (input) => {
+        await rm(input.segmentPaths[0], { force: true });
+      },
+    });
+
+    const { id } = await harness.startGeneration(harness.request);
+    const work = await waitForWork(harness.store, id, 'failed');
+
+    expect(work.outputPath).toBeNull();
+    expect(work.error).toMatch(/segment 0.*missing/i);
+    expect(longAudio(work).assembly).toMatchObject({
+      status: 'failed',
+      outputPath: null,
+    });
+    await vi.waitFor(() => expect(harness.jobCoordinator.activeCount).toBe(0));
+  });
+
+  test('does not finish and releases the lock when FFmpeg assembly fails', async () => {
+    const harness = await createHarness({
+      assemblyExecute: async () => {
+        throw new Error('ffmpeg exploded');
+      },
+    });
+
+    const { id } = await harness.startGeneration(harness.request);
+    const work = await waitForWork(harness.store, id, 'failed');
+
+    expect(work.outputPath).toBeNull();
+    expect(work.error).toMatch(/FFmpeg video assembly failed.*ffmpeg exploded/i);
+    expect(longAudio(work).assembly).toMatchObject({
+      status: 'failed',
+      outputPath: null,
+      error: expect.stringMatching(/ffmpeg exploded/i),
+    });
+    await vi.waitFor(() => expect(harness.jobCoordinator.activeCount).toBe(0));
+  });
+});

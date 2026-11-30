@@ -8,6 +8,13 @@ import {
   type AudioDurationReader,
 } from './audio-duration';
 import type { JobCoordinator } from './jobs';
+import { planAudio } from './long-audio-plan';
+import {
+  createAudioWorkflow,
+  createLongAudioPlanHash,
+  createLongAudioWorkMetadata,
+  runLongAudioGeneration,
+} from './long-audio-generation';
 import type { MediaRegistry } from './media';
 import type { Store } from './store';
 import { isSpeechGenerationRequest } from './speech-generation';
@@ -24,9 +31,11 @@ import {
   WORKFLOW_NODES,
   WORKFLOW_PATHS,
 } from '../shared/workflow-nodes';
+import type { AssembleLongAudioVideoInput } from './video-assembly';
 import type {
   GenerationRequest,
   GenerationStartResult,
+  LongAudioWorkMetadata,
   VideoGenerationRequest,
   VideoMode,
   WorkExecutionState,
@@ -57,7 +66,7 @@ type WorkflowGraph = Record<
 >;
 
 export interface GenerationHandlerOptions {
-  store: Pick<Store, 'listAvatars' | 'addWork' | 'updateWork'>;
+  store: Pick<Store, 'listAvatars' | 'getWork' | 'addWork' | 'updateWork'>;
   comfy: Pick<
     ComfyClient,
     'uploadFile' | 'submit' | 'waitForCompletion' | 'history' | 'cancel'
@@ -75,6 +84,8 @@ export interface GenerationHandlerOptions {
   removeFile?: typeof rm;
   cleanupErrorReporter?: (error: unknown) => void;
   progressErrorReporter?: (error: unknown) => void;
+  longAudioAssembler?: (input: AssembleLongAudioVideoInput) => Promise<void>;
+  ffmpegPath?: string;
 }
 
 function resolveWorkflowPath(
@@ -416,6 +427,24 @@ export function createGenerationHandler(
           ? workflowFilename
           : requestedWorkflowPath;
     const acceleration = selectSparkAcceleration(options.acceleration);
+    const longAudioPlan =
+      request.mode === 'audio' && request.duration > 12
+        ? planAudio({
+            trimStartMs: (request.trimStart ?? 0) * 1000,
+            durationMs: request.duration * 1000,
+          })
+        : undefined;
+    const longAudioPlanHash = longAudioPlan === undefined
+      ? undefined
+      : createLongAudioPlanHash({
+          request: request as VideoGenerationRequest & { mode: 'audio' },
+          workflowVersion,
+          photoPath: avatar!.photoPath,
+          workflowPath,
+        });
+    let longAudio = longAudioPlan === undefined
+      ? undefined
+      : createLongAudioWorkMetadata(longAudioPlan, longAudioPlanHash!);
     let stagedAudioPath: string | undefined;
     for (const referencePath of referenceImagePaths) {
       if (!(await mediaRegistry.isSelectedImage(referencePath))) {
@@ -461,6 +490,7 @@ export function createGenerationHandler(
         store.updateWork(workId, {
           metadata: {
             ...baseMetadata,
+            ...(longAudio !== undefined ? { longAudio } : {}),
             execution: currentExecution,
             // Store.updateWork replaces metadata wholesale, so a stage-only
             // update must still carry the last written frame progress.
@@ -500,13 +530,16 @@ export function createGenerationHandler(
       outputPath: null,
       status: 'pending',
       promptId: null,
-      metadata: { ...baseMetadata, execution: currentExecution },
+      metadata: {
+        ...baseMetadata,
+        ...(longAudio !== undefined ? { longAudio } : {}),
+        execution: currentExecution,
+      },
       error: null,
     });
 
     const execution = {
       cancelRequested: false,
-      completed: false,
       cleanupSent: false,
     };
     let submittedPromptId: string | undefined;
@@ -520,13 +553,20 @@ export function createGenerationHandler(
     const cleanupSubmittedPrompt = async (): Promise<void> => {
       if (
         submittedPromptId === undefined ||
-        execution.completed ||
         execution.cleanupSent
       ) {
         return;
       }
       execution.cleanupSent = true;
       await comfy.cancel(submittedPromptId);
+    };
+    const notePromptSubmitted = (promptId: string): void => {
+      submittedPromptId = promptId;
+      execution.cleanupSent = false;
+      store.updateWork(workId, { promptId });
+    };
+    const notePromptFinished = (): void => {
+      submittedPromptId = undefined;
     };
     const interruptIfRequested = async (): Promise<void> => {
       if (!execution.cancelRequested) {
@@ -559,7 +599,12 @@ export function createGenerationHandler(
       latestProgress = progress;
       try {
         store.updateWork(workId, {
-          metadata: { ...baseMetadata, execution: currentExecution, progress },
+          metadata: {
+            ...baseMetadata,
+            ...(longAudio !== undefined ? { longAudio } : {}),
+            execution: currentExecution,
+            progress,
+          },
         });
         lastWrittenProgress = progress;
       } catch (error) {
@@ -644,7 +689,9 @@ export function createGenerationHandler(
         throwIfCancelled();
         const audio =
           request.mode === 'audio'
-            ? await uploadStagedAudio(comfy, stagedAudioPath!, remove)
+            ? longAudioPlan !== undefined
+              ? await comfy.uploadFile({ filePath: stagedAudioPath!, kind: 'audio' })
+              : await uploadStagedAudio(comfy, stagedAudioPath!, remove)
             : undefined;
         throwIfCancelled();
         const frozen = JSON.parse(
@@ -662,65 +709,94 @@ export function createGenerationHandler(
           configuredTransition as number,
           Math.max(1, request.steps - 1),
         );
-        const changes: Record<string, unknown> =
-          request.mode === 'text'
-            ? {
-                ...(hasReferences || request.avatarId === null
-                  ? {}
-                  : { [WORKFLOW_PATHS.text.image]: image }),
-                [WORKFLOW_PATHS.text.prompt]: request.prompt,
-                [WORKFLOW_PATHS.text.duration]: request.duration,
-                [WORKFLOW_PATHS.text.seed]: request.seed,
-                [WORKFLOW_PATHS.text.steps]: request.steps,
-                [WORKFLOW_PATHS.text.output]: `SMO-H3/${workId}`,
+        if (request.mode === 'audio' && longAudioPlan !== undefined) {
+          const outputPath = await runLongAudioGeneration({
+            request: request as VideoGenerationRequest & { mode: 'audio' },
+            workId,
+            plan: longAudioPlan,
+            planHash: longAudioPlanHash!,
+            frozen,
+            image: image!,
+            audio: audio!,
+            transitionStep,
+            acceleration,
+            sourceAudioPath: stagedAudioPath!,
+            outputDirectory,
+            previousWork: originalRetryOf === undefined
+              ? null
+              : store.getWork(originalRetryOf),
+            comfy,
+            copyFile: copy,
+            assemble: options.longAudioAssembler,
+            ffmpegPath: options.ffmpegPath,
+            throwIfCancelled,
+            interruptIfRequested,
+            onPromptSubmitted: notePromptSubmitted,
+            onPromptFinished: notePromptFinished,
+            onMetadata: (metadata, stage, queuePosition) => {
+              longAudio = metadata;
+              if (stage === undefined) {
+                writeState();
+              } else {
+                setExecution(stage, queuePosition);
               }
-            : {
-                [WORKFLOW_PATHS.audio.image]: image,
-                [WORKFLOW_PATHS.audio.audio]: audio,
-                [WORKFLOW_PATHS.audio.prompt]: request.prompt,
-                [WORKFLOW_PATHS.audio.trimStart]: request.trimStart ?? 0,
-                [WORKFLOW_PATHS.audio.trimDuration]: request.duration,
-                [WORKFLOW_PATHS.audio.seed]: request.seed,
-                [WORKFLOW_PATHS.audio.steps]: request.steps,
-                [WORKFLOW_PATHS.audio.output]: `SMO-H3/${workId}`,
-              };
-        changes[WORKFLOW_PATHS[request.mode].transitionStep] = transitionStep;
-        if (request.mode === 'text' && request.steps === 1) {
-          changes[WORKFLOW_PATHS.text.sigmaRefinerStart] = 20;
-        }
-        const patchedWithReferences = patchWorkflow(frozen, changes);
-        const patched = request.mode === 'text'
-          ? hasReferences
-            ? createReferenceTextWorkflow(patchedWithReferences, uploadedNames)
-            : request.avatarId === null
-              ? createNoReferenceTextWorkflow(patchedWithReferences)
-              : patchedWithReferences
-          : patchedWithReferences;
-        if (request.mode === 'audio' && request.steps === 1) {
-          // A one-step BasicScheduler is [sigma, 0]. Force one intermediate
-          // sigma so SelfLift can run one low- and one high-resolution NFE.
-          const refinerId = 'smo_low_step_sigma_refiner';
-          patched[refinerId] = {
-            class_type: 'H3SigmaRefiner',
-            inputs: {
-              extra_steps: 1,
-              start_at_sigma: 20,
-              end_at_sigma: 0,
-              spacing: 'cosine',
-              sigmas: [WORKFLOW_NODES.audio.steps, 0],
             },
-          };
-          patched[WORKFLOW_NODES.audio.seed].inputs.sigmas = [refinerId, 0];
+            onProgress: (progress, metadata) => {
+              longAudio = metadata;
+              flushProgress(progress);
+            },
+            selectOutput: (files) => selectVideoOutput(files, 'audio'),
+            resolveOutputPath: (file) => resolveOutputPath(outputDirectory, file),
+          });
+          store.updateWork(workId, {
+            status: 'done',
+            outputPath,
+            completedAt: nowIso(),
+            error: null,
+          });
+          return;
         }
-        const workflow = applySparkAcceleration(
-          patched,
-          acceleration,
-        );
+
+        let workflow: WorkflowGraph;
+        if (request.mode === 'text') {
+          const changes: Record<string, unknown> = {
+            ...(hasReferences || request.avatarId === null
+              ? {}
+              : { [WORKFLOW_PATHS.text.image]: image }),
+            [WORKFLOW_PATHS.text.prompt]: request.prompt,
+            [WORKFLOW_PATHS.text.duration]: request.duration,
+            [WORKFLOW_PATHS.text.seed]: request.seed,
+            [WORKFLOW_PATHS.text.steps]: request.steps,
+            [WORKFLOW_PATHS.text.output]: `SMO-H3/${workId}`,
+            [WORKFLOW_PATHS.text.transitionStep]: transitionStep,
+          };
+          if (request.steps === 1) {
+            changes[WORKFLOW_PATHS.text.sigmaRefinerStart] = 20;
+          }
+          const patched = patchWorkflow(frozen, changes);
+          workflow = applySparkAcceleration(
+            hasReferences
+              ? createReferenceTextWorkflow(patched, uploadedNames)
+              : request.avatarId === null
+                ? createNoReferenceTextWorkflow(patched)
+                : patched,
+            acceleration,
+          );
+        } else {
+          workflow = createAudioWorkflow({
+            frozen,
+            request: request as VideoGenerationRequest & { mode: 'audio' },
+            workId,
+            image: image!,
+            audio: audio!,
+            transitionStep,
+            acceleration,
+          });
+        }
         throwIfCancelled();
         const submitted = await comfy.submit(workflow);
-        submittedPromptId = submitted.prompt_id;
+        notePromptSubmitted(submitted.prompt_id);
         setExecution('backend-queued');
-        store.updateWork(workId, { promptId: submitted.prompt_id });
         await interruptIfRequested();
         throwIfCancelled();
         await comfy.waitForCompletion(
@@ -728,7 +804,7 @@ export function createGenerationHandler(
           flushProgress,
           handleExecutionUpdate,
         );
-        execution.completed = true;
+        notePromptFinished();
         setExecution('finalizing');
         throwIfCancelled();
         const files = await comfy.history(submitted.prompt_id);
@@ -761,6 +837,10 @@ export function createGenerationHandler(
           } catch {
             // Precise cleanup is best-effort; the original failure stands.
           }
+        }
+        if (longAudio !== undefined && longAudio.phase !== 'failed') {
+          longAudio = { ...longAudio, phase: 'failed' };
+          writeState();
         }
         store.updateWork(workId, {
           status: 'failed',
