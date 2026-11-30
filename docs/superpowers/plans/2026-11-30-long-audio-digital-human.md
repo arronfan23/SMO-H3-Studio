@@ -147,25 +147,25 @@ git commit -m "Generate long digital human videos in segments"
 
 **文件：** `src/main/works.ts`、`src/renderer/AudioDigitalHumanForm.tsx`、`src/renderer/ui.ts`、`src/renderer/WorkProgressBar.tsx`、`tests/unit/works.test.ts`、`tests/unit/studio.test.tsx`
 
-- [ ] **步骤 1：编写作品删除和界面失败测试**
+- [x] **步骤 1：编写作品删除和界面失败测试**
 
 验证长任务只显示一个作品；超过 12 秒时显示自动分段数和最终含收尾时长；AI 润色最多使用 12 秒 H3 单段时长，用户编辑文本在所有段共用。进度区域显示“第 N/M 段”和真实总进度，不显示等待中或虚构完成。
 
 删除作品必须删除最终文件及该作品分段目录，不删除原始音频、模特或新任务复制出的资产。
 
-- [ ] **步骤 2：运行界面与作品测试确认缺失**
+- [x] **步骤 2：运行界面与作品测试确认缺失**
 
 运行：`npx vitest run tests/unit/works.test.ts tests/unit/studio.test.tsx --reporter=dot`
 
 预期：FAIL，长任务缺少计划展示或分段资产未清理。
 
-- [ ] **步骤 3：实现进度与资产生命周期**
+- [x] **步骤 3：实现进度与资产生命周期**
 
 `AudioDigitalHumanForm` 使用真实音频有效时长计算段数，润色调用 `Math.min(12, duration)`，保留同一编辑文本。`readWorkExecution` / `WorkProgressBar` 从 `metadata.longAudio` 和 `metadata.progress` 读取当前段、总段数及真实总进度。
 
 `works.ts` 仅删除该作品拥有的分段目录和最终输出，重试复制后的资产归新作品所有。原始选择文件永不随作品删除。
 
-- [ ] **步骤 4：运行回归并提交**
+- [x] **步骤 4：运行回归并提交**
 
 运行：`npx vitest run tests/unit/works.test.ts tests/unit/studio.test.tsx tests/unit/generation-result-preview.test.tsx --reporter=dot`
 
