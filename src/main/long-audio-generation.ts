@@ -102,7 +102,7 @@ export interface LongAudioPlanHashInput {
   request: AudioRequest;
   workflowVersion: string;
   photoPath: string;
-  workflowPath: string;
+  modelDirectory: string;
 }
 
 export function createLongAudioPlanHash(
@@ -115,7 +115,7 @@ export function createLongAudioPlanHash(
     prompt: input.request.prompt,
     seed: input.request.seed,
     steps: input.request.steps,
-    modelDirectory: resolve(input.workflowPath),
+    modelDirectory: resolve(input.modelDirectory),
   };
   return createHash('sha256').update(JSON.stringify(signature)).digest('hex');
 }
@@ -181,7 +181,7 @@ export interface RunLongAudioGenerationInput extends LongAudioGenerationCallback
   >;
   copyFile?: typeof copyFile;
   assemble?: (input: AssembleLongAudioVideoInput) => Promise<void>;
-  ffmpegPath?: string;
+  ffmpegPath?: string | (() => string);
 }
 
 function errorMessage(error: unknown): string {
@@ -411,7 +411,9 @@ export async function runLongAudioGeneration(
       sourceAudioPath: input.sourceAudioPath,
       plan: input.plan,
       outputPath: finalOutputPath,
-      ffmpegPath: input.ffmpegPath ?? defaultFfmpegPath(),
+      ffmpegPath: typeof input.ffmpegPath === 'function'
+        ? input.ffmpegPath()
+        : input.ffmpegPath ?? defaultFfmpegPath(),
     });
     input.throwIfCancelled();
     await assertVideoFile(finalOutputPath, 'Assembled video');

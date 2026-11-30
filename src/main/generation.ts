@@ -85,7 +85,8 @@ export interface GenerationHandlerOptions {
   cleanupErrorReporter?: (error: unknown) => void;
   progressErrorReporter?: (error: unknown) => void;
   longAudioAssembler?: (input: AssembleLongAudioVideoInput) => Promise<void>;
-  ffmpegPath?: string;
+  ffmpegPath?: string | (() => string);
+  modelDirectory?: string | (() => string);
 }
 
 function resolveWorkflowPath(
@@ -440,7 +441,9 @@ export function createGenerationHandler(
           request: request as VideoGenerationRequest & { mode: 'audio' },
           workflowVersion,
           photoPath: avatar!.photoPath,
-          workflowPath,
+          modelDirectory: typeof options.modelDirectory === 'function'
+            ? options.modelDirectory()
+            : options.modelDirectory ?? workflowPath,
         });
     let longAudio = longAudioPlan === undefined
       ? undefined

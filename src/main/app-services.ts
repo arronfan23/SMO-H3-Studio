@@ -690,6 +690,8 @@ export async function createAppServices(
         ensureReady: () => activeComfyProcess!.ensureReady(),
         acceleration: environmentConfig ?? undefined,
         durationReader,
+        ffmpegPath,
+        modelDirectory: () => activeEnvironmentPaths.modelDirectory,
       });
 
     const speechModelDirectory = join(

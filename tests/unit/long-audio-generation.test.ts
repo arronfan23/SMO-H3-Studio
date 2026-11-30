@@ -149,6 +149,8 @@ async function createHarness(
     ensureReady?: () => Promise<unknown>;
     assemblyExecute?: VideoAssemblyExecutor;
     beforeAssembly?: (input: AssembleLongAudioVideoInput) => Promise<void>;
+    ffmpegPath?: string | (() => string);
+    modelDirectory?: string | (() => string);
   } = {},
 ) {
   const directory = await mkdtemp(join(tmpdir(), 'smo-h3-long-audio-'));
@@ -202,6 +204,8 @@ async function createHarness(
     uploadsDirectory,
     ensureReady: options.ensureReady,
     durationReader: options.durationReader ?? (async () => 500),
+    ffmpegPath: options.ffmpegPath,
+    modelDirectory: options.modelDirectory,
     longAudioAssembler: async (input: AssembleLongAudioVideoInput) => {
       assemblyCalls.push(input);
       await options.beforeAssembly?.(input);
@@ -353,6 +357,24 @@ describe('long audio serial generation', () => {
     expect(work.metadata?.longAudio).toBeUndefined();
   });
 
+  test('resolves a dynamic ffmpeg path for the final assembly', async () => {
+    const ffmpegPath = join(tmpdir(), 'active-runtime', 'ffmpeg.exe');
+    const resolveFfmpegPath = vi.fn(() => ffmpegPath);
+    const harness = await createHarness({ ffmpegPath: resolveFfmpegPath });
+    const gate = deferred();
+    harness.comfy.gates.set('prompt-1', gate);
+
+    const { id } = await harness.startGeneration(harness.request);
+    await vi.waitFor(() => expect(harness.comfy.waits).toEqual(['prompt-1']));
+    expect(resolveFfmpegPath).not.toHaveBeenCalled();
+    gate.resolve();
+    await waitForWork(harness.store, id, 'done');
+
+    expect(harness.assemblyCalls).toHaveLength(1);
+    expect(harness.assemblyCalls[0].ffmpegPath).toBe(ffmpegPath);
+    expect(resolveFfmpegPath).toHaveBeenCalledTimes(1);
+  });
+
   test('persists aggregate progress from the current segment real frame ratio', async () => {
     const harness = await createHarness();
     const gate = deferred();
@@ -480,6 +502,25 @@ describe('long audio resume and failures', () => {
     expect(
       harness.comfy.submissions.slice(3).map((graph) => graph['86'].inputs.seed),
     ).toEqual([100, 100, 100]);
+  });
+
+  test('does not reuse completed segments after the active model directory changes', async () => {
+    let modelDirectory = join(tmpdir(), 'models-a');
+    const harness = await createHarness({
+      modelDirectory: () => modelDirectory,
+    });
+    harness.comfy.failAtSubmission = 2;
+    const original = await harness.startGeneration(harness.request);
+    const failed = await waitForWork(harness.store, original.id, 'failed');
+    const oldPlanHash = longAudio(failed).planHash;
+    harness.comfy.failAtSubmission = undefined;
+    modelDirectory = join(tmpdir(), 'models-b');
+
+    const retry = await harness.retryWork(original.id);
+    const retried = await waitForWork(harness.store, retry.id, 'done');
+
+    expect(longAudio(retried).planHash).not.toBe(oldPlanHash);
+    expect(harness.comfy.submissions).toHaveLength(6);
   });
 
   test('cancels only the active segment, starts no later segment, and releases the parent lock', async () => {

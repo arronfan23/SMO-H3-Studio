@@ -43,6 +43,13 @@ const { protocolRegisterFileProtocol, electronAppState, legacyEnvironment } =
     legacyEnvironment: { path: 'G:\\SMO-H3-Data', exists: true },
   }));
 
+const { longAudioAssemblies } = vi.hoisted(() => ({
+  longAudioAssemblies: [] as Array<{
+    ffmpegPath: string;
+    outputPath: string;
+  }>,
+}));
+
 vi.mock('electron', () => ({
   app: {
     isPackaged: false,
@@ -78,6 +85,26 @@ vi.mock('../../src/main/hardware', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/main/hardware')>();
   return { ...actual, detectHardware: vi.fn(actual.detectHardware) };
 });
+
+vi.mock('../../src/main/audio-duration', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/audio-duration')>();
+  return {
+    ...actual,
+    createFfprobeDurationReader: () => async () => 60,
+  };
+});
+
+vi.mock('../../src/main/video-assembly', () => ({
+  assembleLongAudioVideo: async (input: {
+    ffmpegPath: string;
+    outputPath: string;
+  }) => {
+    longAudioAssemblies.push(input);
+    const { mkdir, writeFile } = await import('node:fs/promises');
+    await mkdir(dirname(input.outputPath), { recursive: true });
+    await writeFile(input.outputPath, 'production-assembly');
+  },
+}));
 
 const cleanups: Array<() => void | Promise<void>> = [];
 
@@ -142,6 +169,7 @@ afterEach(async () => {
   delete process.env.SMO_TEST_FILE_DIALOG;
   legacyEnvironment.exists = true;
   electronAppState.userDataDirectory = '';
+  longAudioAssemblies.length = 0;
   Object.defineProperty(app, 'isPackaged', { value: false, configurable: true });
   vi.mocked(dialog.showOpenDialog).mockReset();
 });
@@ -502,6 +530,116 @@ describe('createAppServices environment integration', () => {
       undefined,
       configOutputDirectory,
     );
+  });
+
+  test('wires the active runtime ffmpeg and model directory into long audio generation', async () => {
+    const dataDirectory = await useDataDirectory();
+    const modelDirectory = await useDataDirectory();
+    await writeMediaEnvironmentConfig(dataDirectory, modelDirectory);
+    const runtimeRoot = join(dataDirectory, 'runtime', 'sm120');
+    const outputDirectory = join(dataDirectory, 'output');
+    const previousFfmpegPath = process.env.SMO_FFMPEG_PATH;
+    const previousFfprobePath = process.env.SMO_FFPROBE_PATH;
+    delete process.env.SMO_FFMPEG_PATH;
+    delete process.env.SMO_FFPROBE_PATH;
+    cleanups.push(() => {
+      if (previousFfmpegPath === undefined) {
+        delete process.env.SMO_FFMPEG_PATH;
+      } else {
+        process.env.SMO_FFMPEG_PATH = previousFfmpegPath;
+      }
+      if (previousFfprobePath === undefined) {
+        delete process.env.SMO_FFPROBE_PATH;
+      } else {
+        process.env.SMO_FFPROBE_PATH = previousFfprobePath;
+      }
+    });
+
+    const services = await createAppServices({ dataDirectory });
+    cleanups.push(() => services.close());
+    const spies: Array<{ mockRestore: () => void }> = [
+      vi.spyOn(ComfyProcessManager.prototype, 'ensureReady').mockResolvedValue({
+        system: {},
+        devices: [],
+      }),
+      vi.spyOn(services.comfy, 'uploadFile').mockImplementation(
+        async ({ kind }) => kind === 'audio' ? 'uploaded/voice.mp3' : 'uploaded/avatar.png',
+      ),
+    ];
+    let submissionCount = 0;
+    spies.push(
+      vi.spyOn(services.comfy, 'submit').mockImplementation(async () => {
+        submissionCount += 1;
+        return {
+          prompt_id: `production-${submissionCount}`,
+          number: submissionCount,
+          node_errors: {},
+        };
+      }),
+      vi.spyOn(services.comfy, 'waitForCompletion').mockResolvedValue(undefined),
+      vi.spyOn(services.comfy, 'history').mockImplementation(async (promptId) => {
+        const directory = join(outputDirectory, 'SMO-H3');
+        await mkdir(directory, { recursive: true });
+        const filename = `${promptId}.mp4`;
+        await writeFile(join(directory, filename), `video-${promptId}`);
+        return [{
+          nodeId: '65',
+          kind: 'gifs',
+          filename,
+          subfolder: 'SMO-H3',
+          type: 'output',
+        }];
+      }),
+    );
+    cleanups.push(() => {
+      for (const spy of spies) spy.mockRestore();
+    });
+
+    const photoPath = join(dataDirectory, 'avatar.png');
+    const audioPath = join(dataDirectory, 'voice.mp3');
+    await Promise.all([
+      writeFile(photoPath, 'avatar'),
+      writeFile(audioPath, 'audio'),
+    ]);
+    const avatar = services.store.createAvatar({
+      name: 'Production presenter',
+      photoPath,
+    });
+    const selectedAudioPath = await services.files.authorizeDroppedAudio(audioPath);
+    const request = {
+      mode: 'audio' as const,
+      avatarId: avatar.id,
+      prompt: 'Production long audio',
+      duration: 36,
+      seed: 42,
+      steps: 8,
+      audioPath: selectedAudioPath,
+    };
+
+    const { id } = await services.startGeneration(request);
+    await vi.waitFor(() => {
+      expect(services.store.getWork(id)?.status).toBe('done');
+    });
+    const work = services.store.getWork(id)!;
+
+    expect(submissionCount).toBe(3);
+    expect(longAudioAssemblies).toHaveLength(1);
+    expect(longAudioAssemblies[0].ffmpegPath).toBe(
+      join(runtimeRoot, 'tools', 'ffmpeg', 'ffmpeg.exe'),
+    );
+    const expectedPlanHash = createHash('sha256').update(JSON.stringify({
+      request: work.metadata!.request,
+      workflowVersion: work.metadata!.workflowVersion,
+      photoPath: avatar.photoPath,
+      prompt: request.prompt,
+      seed: request.seed,
+      steps: request.steps,
+      modelDirectory,
+    })).digest('hex');
+    expect(work.metadata!.longAudio).toMatchObject({
+      planHash: expectedPlanHash,
+      phase: 'done',
+    });
   });
 
   test('installs image models under the active ComfyUI root and speech under its component root', async () => {
