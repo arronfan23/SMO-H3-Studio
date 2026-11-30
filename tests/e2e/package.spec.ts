@@ -17,6 +17,7 @@ import { startComfyMock } from '../fixtures/mock-comfy';
 import { startLlmMock } from '../fixtures/mock-llm';
 import { writeReadyEnvironment } from '../fixtures/ready-environment';
 import { DEFAULT_MODEL_DIRECTORY } from '../../src/shared/generation-options';
+import type { SmoApi } from '../../src/shared/ipc';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = join(__dirname, '..', '..');
@@ -24,6 +25,9 @@ const RELEASE_DIRECTORY = join(PROJECT_ROOT, 'release');
 const SHORTCUT_SCRIPT = join(PROJECT_ROOT, 'scripts', 'create-shortcut.ps1');
 const TEST_LLM_API_KEY = 'smo-package-test-key';
 const AVATAR_NAME = 'PKG Test Avatar';
+const SINGLE_INSTANCE_TEST_TITLE =
+  'second packaged process exits after waking the existing window during startup';
+const SECOND_INSTANCE_EXIT_TIMEOUT_MS = 15_000;
 
 const execFileAsync = promisify(execFile);
 
@@ -155,6 +159,18 @@ interface PackagedLaunchState {
   cdpBrowser?: Browser;
   innerExe?: string;
   extractionRoot?: string;
+}
+
+interface SecondInstanceLaunch {
+  child: ChildProcess;
+  exited: Promise<{
+    code: number | null;
+    signal: NodeJS.Signals | null;
+    elapsedMs: number;
+    error?: unknown;
+  }>;
+  logs: string[];
+  initialWindowCount: number;
 }
 
 // Processes are matched by extraction path with a strict boundary (root equal
@@ -494,6 +510,9 @@ test.describe('SMO.H3 Studio portable package', () => {
   let outputDirectory: string;
   let userDataDir: string;
   let avatarImagePath: string;
+  let innerLaunchArguments: string[] = [];
+  let innerLaunchEnvironment: Record<string, string> = {};
+  let secondInstance: SecondInstanceLaunch | undefined;
 
   // Two-layer launch against the REAL portable artifact:
   // 1. Spawn the portable wrapper itself with a fixed CDP port; connect over CDP
@@ -505,7 +524,45 @@ test.describe('SMO.H3 Studio portable package', () => {
   // Every stage records its handle in launchState immediately. Stage budgets
   // (discovery 90s + CDP 60s + inner launch 60s) stay well under the 300s
   // hook/test timeout, leaving room for the test body and for teardown.
-  async function launchPackaged(): Promise<string> {
+  async function launchSecondInstanceDuringStartup(): Promise<void> {
+    const initialWindowCount = await app!.evaluate(({ BrowserWindow }) => {
+      const windows = BrowserWindow.getAllWindows();
+      if (windows.length !== 1) {
+        throw new Error(`Expected one initial window, found ${windows.length}`);
+      }
+      windows[0].hide();
+      return windows.length;
+    });
+
+    const logs: string[] = [];
+    const startedAt = Date.now();
+    const child = spawn(launchState.innerExe!, innerLaunchArguments, {
+      env: innerLaunchEnvironment,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const collectLog = (data: Buffer | string) =>
+      logs.push(typeof data === 'string' ? data : data.toString());
+    child.stdout?.on('data', collectLog);
+    child.stderr?.on('data', collectLog);
+    const exited = once(child, 'exit').then(
+      ([code, signal]) => ({
+        code,
+        signal,
+        elapsedMs: Date.now() - startedAt,
+      }),
+      (error: unknown) => ({
+        code: null,
+        signal: null,
+        elapsedMs: Date.now() - startedAt,
+        error,
+      }),
+    );
+    secondInstance = { child, exited, logs, initialWindowCount };
+  }
+
+  async function launchPackaged(
+    onFirstWindow?: () => Promise<void>,
+  ): Promise<string> {
     const portableExe = await findPortableExe();
     const cdpPort = await reserveFreePort();
     const wrapperDataDirectory = join(tempDirectory!, 'wrapper-data');
@@ -575,34 +632,37 @@ test.describe('SMO.H3 Studio portable package', () => {
     expect(cdpPage.url().startsWith('file://')).toBe(true);
 
     // Layer 3 (budget 60s): drive the SAME extracted exe with Playwright's Electron transport.
+    innerLaunchArguments = [
+      '--disable-gpu',
+      '--disable-software-rasterizer',
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--user-data-dir',
+      userDataDir,
+    ];
+    innerLaunchEnvironment = {
+      ...process.env,
+      SMO_DATA_DIRECTORY: dataDirectory,
+      SMO_OUTPUT_DIRECTORY: outputDirectory,
+      SMO_COMFYUI_BASE_URL: comfyMock.baseUrl,
+      SMO_FFMPEG_PATH: FFMPEG_PATH,
+      // Must be ignored by the packaged app (unit-covered guard); the
+      // packaged flow must never depend on the test file dialog.
+      SMO_TEST_FILE_DIALOG: JSON.stringify([avatarImagePath]),
+    };
     app = await electron.launch({
       executablePath: innerExe,
       timeout: 60_000,
-      args: [
-        '--disable-gpu',
-        '--disable-software-rasterizer',
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--user-data-dir',
-        userDataDir,
-      ],
-      env: {
-        ...process.env,
-        SMO_DATA_DIRECTORY: dataDirectory,
-        SMO_OUTPUT_DIRECTORY: outputDirectory,
-        SMO_COMFYUI_BASE_URL: comfyMock.baseUrl,
-        SMO_FFMPEG_PATH: FFMPEG_PATH,
-        // Must be ignored by the packaged app (unit-covered guard); the
-        // packaged flow must never depend on the test file dialog.
-        SMO_TEST_FILE_DIALOG: JSON.stringify([avatarImagePath]),
-      },
+      args: innerLaunchArguments,
+      env: innerLaunchEnvironment,
     });
     attachMainProcessLogs(app, mainProcessRaw);
     app.on('window', (windowPage) =>
       attachRendererLogs(windowPage, pageErrors, consoleErrors, rendererLogs),
     );
     page = await app.firstWindow();
+    await onFirstWindow?.();
     await page.evaluate(async () => {
       const api = (window as unknown as {
         smo: { app: { getVersion(): Promise<string> } };
@@ -622,11 +682,14 @@ test.describe('SMO.H3 Studio portable package', () => {
     return discoveredResourcesPath;
   }
 
-  test.beforeEach(async () => {
+  test.beforeEach(async ({}, testInfo) => {
     launchState.wrapper = undefined;
     launchState.cdpBrowser = undefined;
     launchState.innerExe = undefined;
     launchState.extractionRoot = undefined;
+    innerLaunchArguments = [];
+    innerLaunchEnvironment = {};
+    secondInstance = undefined;
     tempDirectory = await mkdtemp(join(tmpdir(), 'smo-package-e2e-'));
     const root = tempDirectory;
     const mediaDirectory = join(root, 'media');
@@ -665,7 +728,11 @@ test.describe('SMO.H3 Studio portable package', () => {
     mainProcessRaw = [];
     resourcesPath = undefined;
 
-    resourcesPath = await launchPackaged();
+    resourcesPath = await launchPackaged(
+      testInfo.title === SINGLE_INSTANCE_TEST_TITLE
+        ? launchSecondInstanceDuringStartup
+        : undefined,
+    );
   });
 
   test.afterEach(async () => {
@@ -693,6 +760,7 @@ test.describe('SMO.H3 Studio portable package', () => {
     const diagnosticLog = [
       ...pageErrors.map((error) => error.message),
       ...rendererLogs,
+      ...(secondInstance?.logs ?? []),
       mainProcessRaw
         .map((chunk) => (typeof chunk === 'string' ? chunk : chunk.toString()))
         .join(''),
@@ -824,15 +892,94 @@ test.describe('SMO.H3 Studio portable package', () => {
     const dialog = page!.getByRole('dialog', { name: '更新内容' });
     await expect(dialog).toBeVisible();
     await expect(dialog).toContainText(`版本 ${version}`);
-    await expect(dialog).toContainText('制作台支持自适应双栏');
-    await expect(dialog).toContainText('参考音合成与声音克隆合并为统一声音生成流程');
-    await expect(dialog).toContainText('音频数字人模特预览迁入编辑区');
+    await expect(dialog).toContainText('重复打开只唤醒现有托盘程序');
+    await expect(dialog).toContainText('语音与图像组件支持本地校验恢复，无需重复下载');
+    await expect(dialog).toContainText('环境就绪后自动恢复图像组件');
     await expect(dialog).not.toContainText('优化了稳定性与使用体验');
+    await expect(dialog).not.toContainText('制作台支持自适应双栏');
 
     await dialog.getByRole('button', { name: '开始使用' }).click();
     await expect(dialog).toHaveCount(0);
     await page!.reload();
     await expect(page!.getByRole('dialog', { name: '更新内容' })).toHaveCount(0);
+  });
+
+  test(SINGLE_INSTANCE_TEST_TITLE, async () => {
+    if (!secondInstance) {
+      throw new Error('The second packaged process was not launched during startup');
+    }
+    const secondary = secondInstance;
+    expect(secondary.child.pid).not.toBe(app!.process().pid);
+
+    let exitTimeout: NodeJS.Timeout | undefined;
+    try {
+      const exit = await Promise.race([
+        secondary.exited,
+        new Promise<never>((_, reject) => {
+          exitTimeout = setTimeout(
+            () => reject(new Error(
+              `Second packaged process did not exit within ${SECOND_INSTANCE_EXIT_TIMEOUT_MS}ms: ${secondary.logs.join('')}`,
+            )),
+            SECOND_INSTANCE_EXIT_TIMEOUT_MS,
+          );
+        }),
+      ]);
+      if (exit.error !== undefined) {
+        throw new Error(
+          `Second packaged process failed to start: ${String(exit.error)}; ${secondary.logs.join('')}`,
+        );
+      }
+      expect(
+        exit.elapsedMs,
+        'Second packaged process must exit promptly after its real spawn',
+      ).toBeLessThan(SECOND_INSTANCE_EXIT_TIMEOUT_MS);
+      expect(exit.code, secondary.logs.join('')).toBe(0);
+      expect(exit.signal).toBeNull();
+    } finally {
+      if (exitTimeout) clearTimeout(exitTimeout);
+    }
+
+    expect(app!.process().exitCode).toBeNull();
+    expect(app!.process().signalCode).toBeNull();
+    await expect
+      .poll(
+        () => app!.evaluate(({ BrowserWindow }) => {
+          const windows = BrowserWindow.getAllWindows();
+          return {
+            count: windows.length,
+            visible: windows[0]?.isVisible() ?? false,
+            focused: windows[0]?.isFocused() ?? false,
+          };
+        }),
+        { timeout: 15_000 },
+      )
+      .toEqual({
+        count: secondary.initialWindowCount,
+        visible: true,
+        focused: true,
+      });
+
+    const services = await page!.evaluate(async () => {
+      const api = (window as unknown as { smo: SmoApi }).smo;
+      const [version, works, avatars, health] = await Promise.all([
+        api.app.getVersion(),
+        api.works.list(),
+        api.avatars.list(),
+        api.comfy.health(),
+      ]);
+      return {
+        version,
+        workCount: works.length,
+        avatarNames: avatars.map((avatar) => avatar.name),
+        comfyOs: health.system.os,
+      };
+    });
+    expect(services).toEqual({
+      version: packageManifest.version,
+      workCount: 0,
+      avatarNames: [AVATAR_NAME],
+      comfyOs: 'Windows',
+    });
   });
 
   test('packaged app completes a text-to-video work against local mocks', async () => {

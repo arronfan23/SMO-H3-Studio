@@ -3,6 +3,11 @@ import { useEffect, useState } from 'react';
 export const SEEN_VERSION_STORAGE_KEY = 'smo-h3-studio:seen-version';
 
 const RELEASE_NOTES: Record<string, string[]> = {
+  '0.6.4': [
+    '重复打开只唤醒现有托盘程序，不再启动第二个应用实例。',
+    '语音与图像组件支持本地校验恢复，无需重复下载。',
+    '环境就绪后自动恢复图像组件，可直接继续使用。',
+  ],
   '0.6.3': [
     '制作台支持自适应双栏，宽屏并排、窄屏自动堆叠。',
     '图片与视频在输出区完整缩放，保持原始比例。',

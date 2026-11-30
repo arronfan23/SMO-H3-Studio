@@ -4,7 +4,13 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { ReleaseNotesDialog } from '../../src/renderer/ReleaseNotesDialog';
 import type { SmoApi } from '../../src/shared/ipc';
 
-const CURRENT_NOTES = [
+const NOTES_0_6_4 = [
+  '重复打开只唤醒现有托盘程序，不再启动第二个应用实例。',
+  '语音与图像组件支持本地校验恢复，无需重复下载。',
+  '环境就绪后自动恢复图像组件，可直接继续使用。',
+];
+
+const NOTES_0_6_3 = [
   '制作台支持自适应双栏，宽屏并排、窄屏自动堆叠。',
   '图片与视频在输出区完整缩放，保持原始比例。',
   '参考音合成与声音克隆合并为统一声音生成流程，情绪与语气为可选项。',
@@ -25,20 +31,39 @@ afterEach(() => {
 });
 
 describe('ReleaseNotesDialog', () => {
-  test('shows all 0.6.3 changes without falling back to generic or legacy notes', async () => {
+  test('shows all 0.6.4 changes without falling back to generic or legacy notes', async () => {
+    mockVersion('0.6.4');
+    render(<ReleaseNotesDialog />);
+
+    const dialog = await screen.findByRole('dialog', { name: '更新内容' });
+    expect(dialog).toHaveTextContent('版本 0.6.4');
+    for (const note of NOTES_0_6_4) {
+      expect(dialog).toHaveTextContent(note);
+    }
+    expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
+    for (const note of NOTES_0_6_3) {
+      expect(dialog).not.toHaveTextContent(note);
+    }
+    expect(dialog).not.toHaveTextContent('三脚猫支持多轮工具调用');
+  });
+
+  test('keeps the 0.6.3 notes separate from 0.6.4', async () => {
     mockVersion('0.6.3');
     render(<ReleaseNotesDialog />);
 
     const dialog = await screen.findByRole('dialog', { name: '更新内容' });
     expect(dialog).toHaveTextContent('版本 0.6.3');
-    for (const note of CURRENT_NOTES) {
+    for (const note of NOTES_0_6_3) {
       expect(dialog).toHaveTextContent(note);
+    }
+    for (const note of NOTES_0_6_4) {
+      expect(dialog).not.toHaveTextContent(note);
     }
     expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
     expect(dialog).not.toHaveTextContent('三脚猫支持多轮工具调用');
   });
 
-  test('keeps the 0.6.0 legacy notes separate from 0.6.3', async () => {
+  test('keeps the 0.6.0 legacy notes separate from later releases', async () => {
     mockVersion('0.6.0');
     render(<ReleaseNotesDialog />);
 
@@ -46,7 +71,7 @@ describe('ReleaseNotesDialog', () => {
     expect(dialog).toHaveTextContent('版本 0.6.0');
     expect(dialog).toHaveTextContent('三脚猫支持多轮工具调用');
     expect(dialog).toHaveTextContent('新增版本更新内容提示');
-    for (const note of CURRENT_NOTES) {
+    for (const note of [...NOTES_0_6_3, ...NOTES_0_6_4]) {
       expect(dialog).not.toHaveTextContent(note);
     }
     expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
