@@ -5,8 +5,8 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -608,10 +608,10 @@ test.describe('SMO.H3 Studio portable package', () => {
     wrapper.stderr?.on('data', collectWrapperLog);
 
     // Layer 1 (budget 90s): find the exe this wrapper extracted.
-    const innerExe = await waitForChildExe(wrapper, 90_000, () => wrapperLogs.join(''));
-    launchState.innerExe = innerExe;
-    launchState.extractionRoot = dirname(innerExe);
-    expect(innerExe.toLowerCase().startsWith(tmpdir().toLowerCase())).toBe(true);
+    const wrapperInnerExe = await waitForChildExe(wrapper, 90_000, () => wrapperLogs.join(''));
+    launchState.innerExe = wrapperInnerExe;
+    launchState.extractionRoot = dirname(wrapperInnerExe);
+    expect(wrapperInnerExe.toLowerCase().startsWith(tmpdir().toLowerCase())).toBe(true);
 
     // Layer 2 (budget 60s): prove the wrapper-launched instance serves the packaged UI.
     let cdpBrowser: Browser;
@@ -630,6 +630,27 @@ test.describe('SMO.H3 Studio portable package', () => {
       .poll(async () => cdpPage.title(), { timeout: 60_000 })
       .toBe('SMO.H3 Studio');
     expect(cdpPage.url().startsWith('file://')).toBe(true);
+
+    // Preserve the real extracted app before the wrapper exits and removes its
+    // temporary directory. The copy keeps layer 3 on the same packaged bits.
+    const innerExe = join(
+      tempDirectory!,
+      'extracted-app',
+      basename(wrapperInnerExe),
+    );
+    await cp(dirname(wrapperInnerExe), dirname(innerExe), { recursive: true });
+
+    // The wrapper-launched app owns the single-instance lock. Fully stop it
+    // before launching the preserved exe through Playwright.
+    await cleanupPackagedLaunch(launchState);
+    await expect
+      .poll(() => wrapper.exitCode !== null || wrapper.signalCode !== null, {
+        timeout: 15_000,
+      })
+      .toBe(true);
+    expect(await countProcessesUnder(dirname(wrapperInnerExe))).toBe(0);
+    launchState.innerExe = innerExe;
+    launchState.extractionRoot = dirname(innerExe);
 
     // Layer 3 (budget 60s): drive the SAME extracted exe with Playwright's Electron transport.
     innerLaunchArguments = [
