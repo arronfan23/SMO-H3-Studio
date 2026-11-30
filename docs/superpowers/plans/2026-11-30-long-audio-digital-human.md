@@ -93,19 +93,19 @@ git commit -m "Add long audio planning and assembly"
 
 **文件：** `src/main/long-audio-generation.ts`、`src/main/generation.ts`、`src/shared/types.ts`、`tests/unit/long-audio-generation.test.ts`、`tests/unit/generation.test.ts`
 
-- [ ] **步骤 1：编写串行、进度和续作失败测试**
+- [x] **步骤 1：编写串行、进度和续作失败测试**
 
 使用现有 `createHarness` 和模拟 ComfyUI，构造 36 秒请求。预期三次提交的起止为 0–12、12–24、24–36，所有图使用同一模特、提示词、种子和步骤，只有末段帧表达式含 `+48`。断言任一时刻最多一个活动 prompt，最终只产生一个 `done` 作品。
 
 第三次提交失败后重试，断言前两次输出复制到新任务目录，仅重新执行第三段。删除旧任务资产不得影响新任务。400 秒只验证计划 34 段，不执行 34 次模拟推理。
 
-- [ ] **步骤 2：运行测试确认长任务未编排**
+- [x] **步骤 2：运行测试确认长任务未编排**
 
 运行：`npx vitest run tests/unit/long-audio-generation.test.ts tests/unit/generation.test.ts --reporter=dot`
 
 预期：FAIL，当前只提交一次完整 36 秒图或长任务不可恢复。
 
-- [ ] **步骤 3：实现长音频编排**
+- [x] **步骤 3：实现长音频编排**
 
 新增元数据：
 
@@ -130,13 +130,13 @@ interface LongAudioWorkMetadata {
 
 进度按 `(已完成段数 + 当前段真实比例) / 总段数` 持久化，上传、排队、采样、分段收尾和最终合成均写真实阶段。缺段、损坏输出或 FFmpeg 失败不能标记完成。
 
-- [ ] **步骤 4：运行编排与既有生成回归**
+- [x] **步骤 4：运行编排与既有生成回归**
 
 运行：`npx vitest run tests/unit/long-audio-generation.test.ts tests/unit/generation.test.ts --reporter=dot`
 
 预期：PASS；短音频、文本视频、取消、重试和超时行为不变。再运行 `npm run typecheck`。
 
-- [ ] **步骤 5：提交长音频编排**
+- [x] **步骤 5：提交长音频编排**
 
 ```bash
 git add src/main/long-audio-generation.ts src/main/generation.ts src/shared/types.ts tests/unit/long-audio-generation.test.ts tests/unit/generation.test.ts
