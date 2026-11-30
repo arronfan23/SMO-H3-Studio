@@ -194,7 +194,7 @@ git commit -m "Restore installed media components on startup"
 
 预期：安装版、便携版生成，全部 package 测试通过。计算两个 exe 的 SHA-256 并写入 `release/SHA256SUMS-0.6.4.txt`。
 
-- [ ] **步骤 4：发布与覆盖安装**
+- [x] **步骤 4：发布与覆盖安装**
 
 提交、推送 `codex/runtime-in-app-repo` 和 `v0.6.4` 标签，创建 GitHub Release 并上传两个 exe 与校验清单。使用 `gh release view v0.6.4 --json assets` 核对远端 digest。
 
