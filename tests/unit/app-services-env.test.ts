@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -31,6 +31,8 @@ import { detectHardware } from '../../src/main/hardware';
 import type { EnvironmentBackendInput } from '../../src/main/environment-setup';
 import type { EnvironmentPaths } from '../../src/shared/environment';
 import * as downloadModule from '../../src/main/download';
+import { MediaComponentService } from '../../src/main/media-components';
+import rawMediaComponentManifest from '../../resources/environment/media-components.json';
 
 const { protocolRegisterFileProtocol, electronAppState, legacyEnvironment } =
   vi.hoisted(() => ({
@@ -87,6 +89,7 @@ async function useDataDirectory(): Promise<string> {
 
 async function startHttpServer(
   options: {
+    port?: number;
     objectInfo?: Record<string, unknown>;
     onObjectInfo?: (call: number) =>
       | { status?: number; body?: unknown }
@@ -110,7 +113,7 @@ async function startHttpServer(
     response.writeHead(status, { 'Content-Type': 'application/json' });
     response.end(typeof body === 'string' ? body : JSON.stringify(body));
   });
-  server.listen(0, '127.0.0.1');
+  server.listen(options.port ?? 0, '127.0.0.1');
   await once(server, 'listening');
   const address = server.address() as AddressInfo;
   let closed = false;
@@ -203,6 +206,16 @@ async function writeVerifiedRuntime(runtimeRoot: string): Promise<void> {
   const manifestPath = join(runtimeRoot, 'docs', 'file-manifest.sha256');
   await mkdir(dirname(manifestPath), { recursive: true });
   await writeFile(manifestPath, `${manifest}\n`);
+}
+
+async function writeInstalledImageComponents(modelDirectory: string): Promise<void> {
+  for (const file of rawMediaComponentManifest.components.image.files) {
+    const destination = join(dirname(modelDirectory), ...file.path.split('/'));
+    await mkdir(dirname(destination), { recursive: true });
+    await writeFile(destination, '');
+    // Startup restoration only stats these files; sparse files avoid large fixtures.
+    await truncate(destination, file.size);
+  }
 }
 
 describe('createAppServices defaults', () => {
@@ -552,6 +565,131 @@ describe('createAppServices environment integration', () => {
       );
     }
     expect(upstream.objectInfoCalls).toBe(2);
+  });
+
+  test('restores installed image components only after an offline backend becomes ready', async () => {
+    const dataDirectory = await useDataDirectory();
+    const modelDirectory = join(dataDirectory, 'models', 'diffusion_models');
+    await writeMediaEnvironmentConfig(dataDirectory, modelDirectory);
+    await writeVerifiedRuntime(join(dataDirectory, 'runtime', 'sm120'));
+    await writeInstalledImageComponents(modelDirectory);
+    const reservation = await startHttpServer();
+    const comfyBaseUrl = reservation.baseUrl;
+    const port = Number(new URL(comfyBaseUrl).port);
+    await reservation.close();
+    const objectInfoSpy = vi.spyOn(ComfyClient.prototype, 'objectInfo');
+    cleanups.push(() => objectInfoSpy.mockRestore());
+    const ensureReady = vi
+      .spyOn(ComfyProcessManager.prototype, 'ensureReady')
+      .mockResolvedValue({ system: { os: 'test' }, devices: [] });
+    cleanups.push(() => ensureReady.mockRestore());
+    const download = vi.spyOn(downloadModule, 'downloadFile').mockRejectedValue(
+      new Error('Unexpected component download'),
+    );
+    cleanups.push(() => download.mockRestore());
+    const services = await createAppServices({ dataDirectory, comfyBaseUrl });
+    cleanups.push(() => services.close());
+
+    await vi.waitFor(() => {
+      expect(services.components.getState('image').status).not.toBe('checking');
+    });
+    const inspectionsBeforeBackend = objectInfoSpy.mock.calls.length;
+    const upstream = await startHttpServer({
+      port,
+      objectInfo: Object.fromEntries(
+        [
+          ...REQUIRED_COMFY_NODES,
+          'MiniMaxH3SparkAttentionSM120',
+          ...REQUIRED_IMAGE_COMFY_NODES,
+        ].map((node) => [node, {}]),
+      ),
+    });
+    cleanups.push(() => upstream.close());
+
+    await expect(services.environment.validate()).resolves.toMatchObject({
+      stage: 'ready',
+      healthy: true,
+    });
+    await vi.waitFor(() => {
+      expect(services.components.getState('image')).toMatchObject({
+        status: 'ready',
+        active: false,
+      });
+    });
+    expect(inspectionsBeforeBackend).toBe(0);
+    expect(download).not.toHaveBeenCalled();
+
+    const inspectionsAfterRestore = objectInfoSpy.mock.calls.length;
+    await services.environment.validate();
+    expect(objectInfoSpy.mock.calls.length).toBe(inspectionsAfterRestore + 1);
+    expect(download).not.toHaveBeenCalled();
+  });
+
+  test('restores image components after a no-config environment installation completes', async () => {
+    const dataDirectory = await useDataDirectory();
+    const modelDirectory = join(dataDirectory, 'models', 'diffusion_models');
+    const readyConfig = {
+      schemaVersion: 1 as const,
+      runtimeId: 'sm120' as const,
+      runtimeRoot: join(dataDirectory, 'runtime', 'sm120'),
+      modelDirectory,
+      outputDirectory: join(dataDirectory, 'output'),
+      installRoot: dataDirectory,
+      profile: 'balanced-16gb' as const,
+      hardwareFingerprint: {
+        gpu: 'NVIDIA RTX 5090',
+        vramGiB: 24,
+        ramGiB: 64,
+        cudaComputeCapability: '12.0',
+      },
+      manifestVersion: '1',
+      status: 'ready' as const,
+      createdAt: '2026-01-01T00:00:00+08:00',
+      updatedAt: '2026-01-01T00:00:00+08:00',
+    };
+    const start = vi.spyOn(EnvironmentSetupService.prototype, 'start').mockResolvedValue({
+      config: readyConfig,
+      hardware: null,
+      selection: null,
+      installRoot: dataDirectory,
+      stage: 'ready',
+      progress: { downloadedBytes: 0, totalBytes: 0 },
+      error: null,
+      active: false,
+      healthy: true,
+    });
+    cleanups.push(() => start.mockRestore());
+    const restore = vi.spyOn(MediaComponentService.prototype, 'restore').mockImplementation(
+      async (id) => ({
+        id,
+        status: 'ready',
+        downloadedBytes: 1,
+        totalBytes: 1,
+        currentFile: null,
+        error: null,
+        active: false,
+      }),
+    );
+    cleanups.push(() => restore.mockRestore());
+    const download = vi.spyOn(downloadModule, 'downloadFile').mockRejectedValue(
+      new Error('Unexpected component download'),
+    );
+    cleanups.push(() => download.mockRestore());
+    const services = await createAppServices({ dataDirectory });
+    cleanups.push(() => services.close());
+    const startupImageRestores = restore.mock.calls.filter(([id]) => id === 'image').length;
+
+    await expect(services.environment.start({
+      profileId: 'balanced-16gb',
+      installRoot: dataDirectory,
+    })).resolves.toMatchObject({ stage: 'ready', healthy: true });
+    await vi.waitFor(() => {
+      expect(restore.mock.calls.filter(([id]) => id === 'image').length)
+        .toBe(startupImageRestores + 1);
+    });
+    expect(startupImageRestores).toBe(0);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(download).not.toHaveBeenCalled();
   });
 
   test('marks image installation failed when the post-install model refresh fails and allows retry', async () => {

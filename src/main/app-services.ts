@@ -47,6 +47,7 @@ import { WorkService } from './works';
 import type {
   EnvironmentConfig,
   EnvironmentPaths,
+  EnvironmentState,
 } from '../shared/environment';
 import {
   MediaRegistry,
@@ -711,7 +712,27 @@ export async function createAppServices(
         inspectImageRuntime(await comfy!.objectInfo()),
     });
     void mediaComponents.restore('speech').catch(() => undefined);
-    void mediaComponents.restore('image').catch(() => undefined);
+    const restoreImageComponents = (environmentChanged: boolean): void => {
+      if (environmentChanged) mediaComponents!.cancel('image');
+      if (!environmentChanged && mediaComponents!.getState('image').status === 'ready') {
+        return;
+      }
+      void mediaComponents!.restore('image').catch(() => undefined);
+    };
+    const afterEnvironmentReady = async (
+      operation: () => Promise<EnvironmentState>,
+    ): Promise<EnvironmentState> => {
+      const previousRuntimeRoot = activeEnvironmentPaths.runtimeRoot;
+      const previousModelDirectory = activeEnvironmentPaths.modelDirectory;
+      const state = await operation();
+      if (state.config?.status === 'ready' && state.healthy) {
+        const environmentChanged =
+          !sameRuntimeRoot(previousRuntimeRoot, activeEnvironmentPaths.runtimeRoot) ||
+          !sameRuntimeRoot(previousModelDirectory, activeEnvironmentPaths.modelDirectory);
+        restoreImageComponents(environmentChanged);
+      }
+      return state;
+    };
     const startImageGeneration = createImageGenerationHandler({
       store,
       comfy,
@@ -849,7 +870,11 @@ export async function createAppServices(
       store,
       comfy,
       openComfy,
-      startComfy: () => activeComfyProcess!.ensureReady(),
+      startComfy: async () => {
+        const stats = await activeComfyProcess!.ensureReady();
+        restoreImageComponents(false);
+        return stats;
+      },
       environment: {
         getState: () => Promise.resolve(setup.getState()),
         selectExistingRoot: async () => {
@@ -859,12 +884,12 @@ export async function createAppServices(
           });
           return result.canceled ? null : result.filePaths[0] ?? null;
         },
-        importExisting: (input) => setup.importExisting(input),
+        importExisting: (input) => afterEnvironmentReady(() => setup.importExisting(input)),
         detect: (installRoot?: string) => setup.detect(installRoot),
-        start: (input) => setup.start(input),
-        retry: (input) => setup.retry(input),
+        start: (input) => afterEnvironmentReady(() => setup.start(input)),
+        retry: (input) => afterEnvironmentReady(() => setup.retry(input)),
         cancel: () => setup.cancel(),
-        validate: () => setup.validate(),
+        validate: () => afterEnvironmentReady(() => setup.validate()),
       },
       hardware: {
         detect: () => detectHardware(undefined, outputDirectory),
