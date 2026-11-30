@@ -17,6 +17,7 @@ const FFPROBE_PATH =
   process.env.SMO_FFPROBE_PATH ??
   FFMPEG_PATH.replace(/ffmpeg\.exe$/i, 'ffprobe.exe');
 const FRAME_SIZE = 64;
+const SAMPLE_RATE = 48_000;
 
 interface ProbeResult {
   format: { duration: string };
@@ -82,6 +83,105 @@ async function readPixel(filePath: string, seconds: number): Promise<number[]> {
   return [...bytes.subarray(0, 3)];
 }
 
+async function decodePcm(filePath: string): Promise<Int16Array> {
+  const { stdout } = await execFileAsync(
+    FFMPEG_PATH,
+    [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-i',
+      filePath,
+      '-map',
+      '0:a:0',
+      '-ac',
+      '1',
+      '-ar',
+      String(SAMPLE_RATE),
+      '-f',
+      's16le',
+      'pipe:1',
+    ],
+    {
+      encoding: 'buffer',
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: 30_000,
+      windowsHide: true,
+    },
+  );
+  const bytes = stdout as unknown as Buffer;
+  expect(bytes.byteLength % 2).toBe(0);
+  return new Int16Array(
+    bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+  );
+}
+
+function correlation(
+  reference: Int16Array,
+  referenceStart: number,
+  candidate: Int16Array,
+  candidateStart: number,
+  length: number,
+): number {
+  let dot = 0;
+  let referenceEnergy = 0;
+  let candidateEnergy = 0;
+  for (let index = 0; index < length; index += 1) {
+    const referenceSample = reference[referenceStart + index];
+    const candidateSample = candidate[candidateStart + index];
+    dot += referenceSample * candidateSample;
+    referenceEnergy += referenceSample * referenceSample;
+    candidateEnergy += candidateSample * candidateSample;
+  }
+  const scale = Math.sqrt(referenceEnergy * candidateEnergy);
+  return scale === 0 ? 0 : dot / scale;
+}
+
+function rms(samples: Int16Array): number {
+  let energy = 0;
+  for (const sample of samples) {
+    energy += sample * sample;
+  }
+  return Math.sqrt(energy / samples.length);
+}
+
+function findAudioAlignment(
+  reference: Int16Array,
+  referenceStart: number,
+  candidate: Int16Array,
+  candidateStart: number,
+): { lag: number; correlation: number } {
+  const windowLength = 4_096;
+  const windowCount = 3;
+  let bestLag = 0;
+  let bestCorrelation = Number.NEGATIVE_INFINITY;
+  const scan = (minimumLag: number, maximumLag: number, step: number): void => {
+    for (let lag = minimumLag; lag <= maximumLag; lag += step) {
+      let value = 0;
+      for (let window = 0; window < windowCount; window += 1) {
+        const offset = window * SAMPLE_RATE;
+        value +=
+          correlation(
+            reference,
+            referenceStart + offset,
+            candidate,
+            candidateStart + lag + offset,
+            windowLength,
+          ) / windowCount;
+      }
+      if (value > bestCorrelation) {
+        bestLag = lag;
+        bestCorrelation = value;
+      }
+    }
+  };
+
+  scan(-2_048, 2_048, 4);
+  const coarseLag = bestLag;
+  scan(coarseLag - 3, coarseLag + 3, 1);
+  return { lag: bestLag, correlation: bestCorrelation };
+}
+
 function expectRed(pixel: number[]): void {
   expect(pixel[0]).toBeGreaterThan(180);
   expect(pixel[1]).toBeLessThan(80);
@@ -134,11 +234,25 @@ describe('assembleLongAudioVideo', () => {
       'yuv420p',
       blueSegment,
     ]);
-    await runFfmpeg([
+    const toneFrequencies = [
+      220, 330, 440, 550, 660, 770, 880, 990, 1_100, 1_320, 1_540, 1_760,
+      2_000,
+    ];
+    const toneInputs = toneFrequencies.flatMap((frequency) => [
       '-f',
       'lavfi',
       '-i',
-      'sine=frequency=440:sample_rate=48000:duration=13',
+      `sine=frequency=${frequency}:sample_rate=${SAMPLE_RATE}:duration=1`,
+    ]);
+    const toneLabels = toneFrequencies
+      .map((_, index) => `[${index}:a]`)
+      .join('');
+    await runFfmpeg([
+      ...toneInputs,
+      '-filter_complex',
+      `${toneLabels}concat=n=${toneFrequencies.length}:v=0:a=1[tones]`,
+      '-map',
+      '[tones]',
       '-c:a',
       'pcm_s16le',
       sourceAudio,
@@ -186,6 +300,89 @@ describe('assembleLongAudioVideo', () => {
     const sourceStats = await stat(sourceAudio);
     expect(sourceStats.isFile()).toBe(true);
     expect(sourceStats.size).toBeGreaterThan(0);
+  }, 30_000);
+
+  test('keeps fractional millisecond timing within one 24fps frame', async () => {
+    const outputPath = join(root, 'fractional-duration.mp4');
+    const fractionalPlan = planAudio({
+      trimStartMs: 250,
+      durationMs: 12_000.25,
+    });
+
+    await assembleLongAudioVideo({
+      segmentPaths: [redSegment, blueSegment],
+      sourceAudioPath: sourceAudio,
+      plan: fractionalPlan,
+      outputPath,
+      ffmpegPath: FFMPEG_PATH,
+    });
+
+    const result = await probe(outputPath);
+    const actualDuration = Number(result.format.duration);
+    const plannedDuration = fractionalPlan.finalDurationMs / 1_000;
+    expect(Math.abs(actualDuration - plannedDuration)).toBeLessThanOrEqual(
+      1 / 24,
+    );
+  }, 30_000);
+
+  test('preserves the trimmed waveform and appends two seconds of silence', async () => {
+    const outputPath = join(root, 'soundtrack.mp4');
+    await assembleLongAudioVideo({
+      segmentPaths: [redSegment, blueSegment],
+      sourceAudioPath: sourceAudio,
+      plan,
+      outputPath,
+      ffmpegPath: FFMPEG_PATH,
+    });
+
+    const [reference, decoded] = await Promise.all([
+      decodePcm(sourceAudio),
+      decodePcm(outputPath),
+    ]);
+    const trimSamples = (plan.trimStartMs * SAMPLE_RATE) / 1_000;
+    const sourceSamples = (plan.sourceDurationMs * SAMPLE_RATE) / 1_000;
+    const tailSamples =
+      ((plan.finalDurationMs - plan.sourceDurationMs) * SAMPLE_RATE) / 1_000;
+    expect(decoded.length).toBeGreaterThanOrEqual(sourceSamples + tailSamples);
+
+    const alignment = findAudioAlignment(
+      reference,
+      SAMPLE_RATE,
+      decoded,
+      SAMPLE_RATE - trimSamples,
+    );
+    expect(alignment.correlation).toBeGreaterThan(0.98);
+    expect(Math.abs(alignment.lag)).toBeLessThanOrEqual(1_024);
+
+    const skippedReferenceSamples = Math.max(0, -alignment.lag);
+    const skippedDecodedSamples = Math.max(0, alignment.lag);
+    const comparedSamples = sourceSamples - Math.abs(alignment.lag);
+    const activeCorrelation = correlation(
+      reference,
+      trimSamples + skippedReferenceSamples,
+      decoded,
+      skippedDecodedSamples,
+      comparedSamples,
+    );
+    expect(activeCorrelation).toBeGreaterThan(0.98);
+
+    const referenceRms = rms(
+      reference.subarray(
+        trimSamples + skippedReferenceSamples,
+        trimSamples + skippedReferenceSamples + comparedSamples,
+      ),
+    );
+    const decodedRms = rms(
+      decoded.subarray(
+        skippedDecodedSamples,
+        skippedDecodedSamples + comparedSamples,
+      ),
+    );
+    expect(decodedRms / referenceRms).toBeGreaterThan(0.8);
+    expect(decodedRms / referenceRms).toBeLessThan(1.2);
+
+    const tail = decoded.subarray(sourceSamples, sourceSamples + tailSamples);
+    expect(rms(tail) / 32_768).toBeLessThan(0.001);
   }, 30_000);
 
   test('rejects a missing segment before invoking FFmpeg', async () => {
