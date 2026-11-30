@@ -70,6 +70,41 @@ function belongsToWork(name: string, workId: string): boolean {
   return name === workId || name.startsWith(`${workId}.`) || name.startsWith(`${workId}_`);
 }
 
+const INVALID_WORK_ID_CHARACTERS = /[<>:"/\\|?*\x00-\x1F]/;
+const WINDOWS_RESERVED_WORK_IDS = new Set([
+  'con',
+  'prn',
+  'aux',
+  'nul',
+  'clock$',
+  'conin$',
+  'conout$',
+  ...Array.from({ length: 9 }, (_, index) => `com${index + 1}`),
+  ...Array.from({ length: 9 }, (_, index) => `lpt${index + 1}`),
+  'com\u00b9',
+  'com\u00b2',
+  'com\u00b3',
+  'lpt\u00b9',
+  'lpt\u00b2',
+  'lpt\u00b3',
+]);
+
+function assertValidWorkId(workId: string): string {
+  const deviceName = workId.split('.')[0].replace(/ +$/, '').toLowerCase();
+  if (
+    workId.length === 0 ||
+    workId === '.' ||
+    workId === '..' ||
+    isAbsolute(workId) ||
+    INVALID_WORK_ID_CHARACTERS.test(workId) ||
+    /[. ]$/.test(workId) ||
+    WINDOWS_RESERVED_WORK_IDS.has(deviceName)
+  ) {
+    throw new Error('Invalid work ID: expected a single legal Windows path segment');
+  }
+  return workId;
+}
+
 // Deletes files through an open handle so the bytes removed are exactly the
 // file that passed validation, closing the check-to-delete TOCTOU window.
 // Paths travel through the environment and never appear on the command line.
@@ -252,24 +287,25 @@ export class WorkService {
   }
 
   async deleteWork(id: string): Promise<void> {
-    const work = this.store.getWork(id);
+    const workId = assertValidWorkId(id);
+    const work = this.store.getWork(workId);
     if (work === null) {
-      throw new Error(`Work not found: ${id}`);
+      throw new Error(`Work not found: ${workId}`);
     }
     if (work.status !== 'done' && work.status !== 'failed') {
       throw new Error('Only completed or failed works can be deleted');
     }
-    const segmentDirectory = await this.validateLongAudioSegmentDirectory(work.id, work.mode);
+    const segmentDirectory = await this.validateLongAudioSegmentDirectory(workId, work.mode);
     if (work.outputPath !== null && work.outputPath.trim().length > 0) {
-      await this.removeOutput(work.id, work.mode, work.outputPath);
+      await this.removeOutput(workId, work.mode, work.outputPath);
     } else if (work.status === 'failed' && work.outputPath === null) {
-      await this.removeUntrackedOutput(work.id, work.mode);
+      await this.removeUntrackedOutput(workId, work.mode);
     }
     if (segmentDirectory !== null) {
       const remove = this.removeFile ?? rm;
       await remove(segmentDirectory, { recursive: true, force: true });
     }
-    this.store.deleteWork(id);
+    this.store.deleteWork(workId);
   }
 
   private async validateLongAudioSegmentDirectory(

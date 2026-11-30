@@ -4919,6 +4919,10 @@ describe('works and settings', () => {
     expect(smo.files.mediaUrl).not.toHaveBeenCalledWith(
       'G:\\output\\SMO-H3\\long-work\\segments\\000.mp4',
     );
+    const bar = screen.getByRole('progressbar', { name: '生成进度 long-work' });
+    expect(bar).toHaveAttribute('aria-valuenow', '100');
+    expect(bar).not.toHaveClass('work-progress-indeterminate');
+    expect(screen.getByText('100%')).toBeInTheDocument();
   });
 
   test('uses speech and image 作品 fallback titles without an unknown avatar', async () => {
@@ -5037,6 +5041,53 @@ describe('works and settings', () => {
       ).not.toHaveAttribute('aria-valuenow');
     }
     expect(screen.getByText(/第3\/4段/)).toBeInTheDocument();
+    expect(screen.queryByText(/\d+%/)).not.toBeInTheDocument();
+  });
+
+  test('keeps non-sampling long-audio phases indeterminate with real persisted progress', async () => {
+    const phases = [
+      { phase: 'uploading' as const, progress: 0, text: '正在上传素材' },
+      { phase: 'local-queued' as const, progress: 1, text: '本地排队中' },
+      { phase: 'backend-queued' as const, progress: 1, text: '等待 ComfyUI' },
+      { phase: 'executing' as const, progress: 1, text: '正在加载模型并执行节点' },
+      { phase: 'segment-finalizing' as const, progress: 1.5, text: '正在分段收尾' },
+      { phase: 'assembling' as const, progress: 4, text: '正在合成最终视频' },
+    ];
+    smo.works.list.mockResolvedValue(
+      phases.map(({ phase, progress }, index) =>
+        createWork({
+          id: `real-progress-${phase}`,
+          mode: 'audio',
+          status: 'running',
+          createdAt: new Date(Date.now() - (index + 1) * 1_000).toISOString(),
+          metadata: {
+            progress: { value: progress, max: 4 },
+            execution: {
+              stage: phase === 'assembling' || phase === 'segment-finalizing'
+                ? 'finalizing'
+                : phase,
+              updatedAt: new Date().toISOString(),
+              lastProgressAt: new Date().toISOString(),
+            },
+            longAudio: createLongAudioMetadata(
+              phase,
+              phase === 'assembling' ? null : 0,
+            ),
+          },
+        }),
+      ),
+    );
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: '我的作品' }));
+
+    for (const { phase, text } of phases) {
+      expect(await screen.findByText(new RegExp(text))).toBeInTheDocument();
+      const bar = screen.getByRole('progressbar', {
+        name: `生成进度 real-progress-${phase}`,
+      });
+      expect(bar).not.toHaveAttribute('aria-valuenow');
+      expect(bar).toHaveClass('work-progress-indeterminate');
+    }
     expect(screen.queryByText(/\d+%/)).not.toBeInTheDocument();
   });
 

@@ -338,6 +338,112 @@ describe('WorkService.deleteWork', () => {
     expect(store.getWork(workId)).not.toBeNull();
   });
 
+  test('rejects a traversal work ID before touching retry-work assets or either record', async () => {
+    const { outputDirectory, store, service } = await createHarness();
+    const maliciousId = '../SMO-H3/retry-work';
+    const outputPath = join(outputDirectory, 'SMO-H3', 'retry-work', 'final.mp4');
+    const segmentDirectory = join(outputDirectory, 'SMO-H3', 'retry-work', 'segments');
+    const segmentPath = join(segmentDirectory, '000.mp4');
+    await mkdir(segmentDirectory, { recursive: true });
+    await writeFile(outputPath, 'final');
+    await writeFile(segmentPath, 'segment');
+    store.addWork({
+      id: maliciousId,
+      avatarId: null,
+      mode: 'audio',
+      outputPath,
+      status: 'done',
+      metadata: { longAudio: createLongAudioMetadata([segmentPath], outputPath) },
+    });
+    store.addWork({
+      id: 'retry-work',
+      avatarId: null,
+      mode: 'audio',
+      outputPath,
+      status: 'running',
+    });
+
+    await expect(service.deleteWork(maliciousId)).rejects.toThrow(/invalid work id/i);
+
+    expect(existsSync(outputPath)).toBe(true);
+    expect(existsSync(segmentPath)).toBe(true);
+    expect(store.getWork(maliciousId)).not.toBeNull();
+    expect(store.getWork('retry-work')).not.toBeNull();
+    expect(execFileMock).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    { label: 'an absolute path', id: 'C:\\outside\\retry-work' },
+    { label: 'a forward slash', id: 'bad/name' },
+    { label: 'a backslash', id: 'bad\\name' },
+    { label: 'current directory', id: '.' },
+    { label: 'parent directory', id: '..' },
+    { label: 'a reserved device', id: 'CON' },
+    { label: 'a reserved device with extension', id: 'nul.mp4' },
+    { label: 'a reserved COM device', id: 'COM1' },
+    { label: 'a reserved LPT device', id: 'LPT9' },
+    { label: 'a reserved console device', id: 'CONIN$' },
+    { label: 'a drive separator', id: 'bad:name' },
+    { label: 'a wildcard', id: 'bad?name' },
+    { label: 'a trailing dot', id: 'trailing.' },
+    { label: 'a trailing space', id: 'trailing ' },
+    { label: 'a control character', id: 'bad\u0001name' },
+  ])('rejects $label as a work ID without touching files or records', async ({ id }) => {
+    const { outputDirectory, store, service } = await createHarness();
+    const outputPath = join(outputDirectory, 'legacy-output.mp4');
+    await writeFile(outputPath, 'must survive');
+    store.addWork({
+      id,
+      avatarId: null,
+      mode: 'audio',
+      outputPath,
+      status: 'done',
+    });
+
+    await expect(service.deleteWork(id)).rejects.toThrow(/invalid work id/i);
+
+    expect(existsSync(outputPath)).toBe(true);
+    expect(store.getWork(id)).not.toBeNull();
+    expect(execFileMock).not.toHaveBeenCalled();
+  });
+
+  test('rejects an empty work ID before lookup or file operations', async () => {
+    const { outputDirectory, service } = await createHarness();
+    const outputPath = join(outputDirectory, 'must-survive.mp4');
+    await writeFile(outputPath, 'must survive');
+
+    await expect(service.deleteWork('')).rejects.toThrow(/invalid work id/i);
+
+    expect(existsSync(outputPath)).toBe(true);
+    expect(execFileMock).not.toHaveBeenCalled();
+  });
+
+  test('keeps normal legacy single-segment work IDs compatible', async () => {
+    const { outputDirectory, store, service } = await createHarness();
+    for (const workId of [
+      'legacy-work_2024.01',
+      'Legacy Work 01',
+      '.legacy-work',
+      '作品-2024.01',
+      'COM0',
+    ]) {
+      const outputPath = join(outputDirectory, `${workId}.mp4`);
+      await writeFile(outputPath, 'video');
+      store.addWork({
+        id: workId,
+        avatarId: null,
+        mode: 'text',
+        outputPath,
+        status: 'done',
+      });
+
+      await service.deleteWork(workId);
+
+      expect(existsSync(outputPath)).toBe(false);
+      expect(store.getWork(workId)).toBeNull();
+    }
+  });
+
   test('deletes a failed work record with a null output path when no output matches', async () => {
     const { store, service, avatarId } = await createHarness();
     const failed = store.addWork({

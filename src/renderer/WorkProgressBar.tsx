@@ -61,19 +61,25 @@ export function WorkProgressBar({
   now?: number;
 }) {
   const nowMs = now ?? Date.now();
+  const active = status === 'pending' || status === 'running';
+  const longAudio = active ? execution?.longAudio : undefined;
+  const canUsePersistedProgress =
+    execution?.longAudio === undefined ||
+    (active && execution.longAudio.phase === 'sampling');
   const ratio =
-    progress !== null && progress !== undefined && progress.max > 0
+    canUsePersistedProgress &&
+    progress !== null &&
+    progress !== undefined &&
+    progress.max > 0
       ? Math.min(1, Math.max(0, progress.value / progress.max))
       : null;
   const percent = ratio === null ? null : Math.round(ratio * 100);
 
-  const active = status === 'pending' || status === 'running';
   const stageText = active && execution !== null && execution !== undefined
     ? execution.longAudio !== undefined
       ? LONG_AUDIO_STAGE_TEXT[execution.longAudio.phase]
       : STAGE_TEXT[execution.stage]
     : null;
-  const longAudio = active ? execution?.longAudio : undefined;
   const segmentText =
     longAudio?.currentSegment !== null && longAudio?.currentSegment !== undefined
       ? `第${longAudio.currentSegment + 1}/${longAudio.segmentCount}段`
