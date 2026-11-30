@@ -259,12 +259,54 @@ export class WorkService {
     if (work.status !== 'done' && work.status !== 'failed') {
       throw new Error('Only completed or failed works can be deleted');
     }
+    const segmentDirectory = await this.validateLongAudioSegmentDirectory(work.id, work.mode);
     if (work.outputPath !== null && work.outputPath.trim().length > 0) {
       await this.removeOutput(work.id, work.mode, work.outputPath);
     } else if (work.status === 'failed' && work.outputPath === null) {
       await this.removeUntrackedOutput(work.id, work.mode);
     }
+    if (segmentDirectory !== null) {
+      const remove = this.removeFile ?? rm;
+      await remove(segmentDirectory, { recursive: true, force: true });
+    }
     this.store.deleteWork(id);
+  }
+
+  private async validateLongAudioSegmentDirectory(
+    workId: string,
+    mode: WorkMode,
+  ): Promise<string | null> {
+    if (mode !== 'audio') {
+      return null;
+    }
+    const root = resolve(this.outputDirectory);
+    const candidate = resolve(root, OUTPUT_RULES.audio.subdirectory, workId, 'segments');
+    assertInside(root, candidate);
+    const stats = await lstat(candidate).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') {
+        return null;
+      }
+      throw error;
+    });
+    if (stats === null) {
+      return null;
+    }
+    if (!stats.isDirectory() || stats.isSymbolicLink()) {
+      throw new Error('Work segment directory must be a real directory, not a symbolic link');
+    }
+    const realRoot = await realpath(root);
+    const realCandidate = await realpath(candidate);
+    assertInside(realRoot, realCandidate);
+    const managedCandidate = resolve(
+      realRoot,
+      OUTPUT_RULES.audio.subdirectory,
+      workId,
+      'segments',
+    );
+    if (realCandidate !== managedCandidate) {
+      throw new Error('Work segment directory escapes its managed location');
+    }
+    return realCandidate;
   }
 
   private async removeOutput(workId: string, mode: WorkMode, filePath: string): Promise<void> {

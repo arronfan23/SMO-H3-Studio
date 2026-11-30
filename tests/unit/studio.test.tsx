@@ -13,7 +13,13 @@ import {
 import { DEFAULT_MODEL_DIRECTORY } from '../../src/shared/generation-options';
 import type { PolishResult, SmoApi } from '../../src/shared/ipc';
 import type { EnvironmentState } from '../../src/shared/environment';
-import type { Avatar, SpeechCapabilities, Work } from '../../src/shared/types';
+import type {
+  Avatar,
+  LongAudioPhase,
+  LongAudioWorkMetadata,
+  SpeechCapabilities,
+  Work,
+} from '../../src/shared/types';
 import type { SanmaoStreamEvent } from '../../src/shared/sanmao';
 
 const avatar: Avatar = {
@@ -37,6 +43,47 @@ function createWork(overrides: Partial<Work>): Work {
     metadata: null,
     error: null,
     ...overrides,
+  };
+}
+
+function createLongAudioMetadata(
+  phase: LongAudioPhase = 'sampling',
+  currentSegment: number | null = 1,
+): LongAudioWorkMetadata {
+  return {
+    version: 1,
+    planHash: 'long-audio-plan',
+    plan: {
+      trimStartMs: 0,
+      sourceDurationMs: 38_000,
+      finalDurationMs: 40_000,
+      segmentCount: 4,
+      segments: [0, 1, 2, 3].map((index) => ({
+        index,
+        startMs: index * 12_000,
+        durationMs: index === 3 ? 2_000 : 12_000,
+        tailMs: index === 3 ? 2_000 : 0,
+      })),
+    },
+    segments: [0, 1, 2, 3].map((index) => ({
+      index,
+      start: index * 12_000,
+      duration: index === 3 ? 2_000 : 12_000,
+      tail: index === 3 ? 2_000 : 0,
+      status: index === 0 ? 'done' : index === currentSegment ? 'running' : 'pending',
+      promptId: null,
+      outputPath: index === 0
+        ? `G:\\output\\SMO-H3\\long-work\\segments\\000.mp4`
+        : null,
+      error: null,
+    })),
+    currentSegment,
+    phase,
+    assembly: {
+      status: phase === 'assembling' ? 'running' : phase === 'done' ? 'done' : 'pending',
+      outputPath: phase === 'done' ? 'G:\\output\\SMO-H3\\long-work\\final.mp4' : null,
+      error: null,
+    },
   };
 }
 
@@ -3229,6 +3276,83 @@ describe('audio digital human studio', () => {
     expect(screen.getByLabelText('截取时长（秒）')).toHaveValue(seconds);
   }
 
+  test.each([
+    { seconds: 37, segments: 4 },
+    { seconds: 38, segments: 4 },
+    { seconds: 400, segments: 34 },
+  ])('shows $segments segments and the final freeze-frame duration for $seconds seconds', async ({
+    seconds,
+    segments,
+  }) => {
+    await renderLoadedAudio(`G:\\recordings\\long-${seconds}.mp3`, seconds);
+
+    const hint = screen.getByText(/将自动分 \d+ 段生成/);
+    expect(hint).toHaveTextContent(`将自动分 ${segments} 段生成`);
+    expect(hint).toHaveTextContent(
+      `最终总时长 ${(seconds + 2).toFixed(2)} 秒（含 2 秒定格）`,
+    );
+  });
+
+  test('uses the valid selected clip for the long-audio hint', async () => {
+    await renderLoadedAudio('G:\\recordings\\long-trimmed.mp3', 37);
+    expect(screen.getByText(/将自动分 4 段生成/)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('截取时长（秒）'), { target: { value: '12' } });
+    expect(screen.queryByText(/将自动分 \d+ 段生成/)).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('截取时长（秒）'), { target: { value: '12.01' } });
+    const hint = screen.getByText(/将自动分 2 段生成/);
+    expect(hint).toHaveTextContent('最终总时长 14.01 秒（含 2 秒定格）');
+  });
+
+  test('polishes a long task once with a 12-second scene and submits the edited prompt unchanged', async () => {
+    const audioPath = 'G:\\recordings\\long-polish.mp3';
+    smo.llm.polish.mockResolvedValue({
+      text: '统一场景润色结果',
+      skill: 'h3-prompt-writing',
+      mode: 'ref2va',
+      attempts: 1,
+    });
+    await renderLoadedAudio(audioPath, 37);
+    const panel = within(audioPanel());
+    fireEvent.change(panel.getByLabelText('动作/画面提示词'), {
+      target: { value: '统一场景原始提示词' },
+    });
+
+    fireEvent.click(panel.getByRole('button', { name: 'AI 润色' }));
+
+    expect(await panel.findByRole('textbox', { name: '润色结果' })).toHaveValue(
+      '统一场景润色结果',
+    );
+    expect(smo.llm.polish).toHaveBeenCalledTimes(1);
+    expect(smo.llm.polish).toHaveBeenCalledWith({
+      text: '统一场景原始提示词',
+      duration: 12,
+      imageCount: 1,
+      mode: 'ref2va',
+      referenceLabels: ['<Picture 1>', '<Audio 1>'],
+      skill: 'h3-prompt-writing',
+    });
+
+    fireEvent.change(panel.getByRole('textbox', { name: '润色结果' }), {
+      target: { value: '用户编辑后的统一场景，不要改写' },
+    });
+    fireEvent.click(panel.getByRole('button', { name: '生成视频' }));
+
+    await waitFor(() => expect(smo.jobs.start).toHaveBeenCalledTimes(1));
+    expect(smo.jobs.start).toHaveBeenCalledWith({
+      mode: 'audio',
+      avatarId: avatar.id,
+      prompt: '用户编辑后的统一场景，不要改写',
+      audioPath,
+      trimStart: 0,
+      duration: 37,
+      seed: 42,
+      steps: 6,
+    });
+    expect(smo.llm.polish).toHaveBeenCalledTimes(1);
+  });
+
   test('页面隐藏暂停 JobStatus 轮询，恢复后保留快照并立即刷新', async () => {
     const jobId = 'audio-lifecycle-job';
     const runningWork = createWork({ id: jobId, mode: 'audio', status: 'running' });
@@ -4771,6 +4895,32 @@ describe('works and settings', () => {
     );
   });
 
+  test('shows only the final long-audio work and never lists its segments as works', async () => {
+    const outputPath = 'G:\\output\\SMO-H3\\long-work\\final.mp4';
+    const metadata = createLongAudioMetadata('done', null);
+    smo.works.list.mockResolvedValue([
+      createWork({
+        id: 'long-work',
+        mode: 'audio',
+        status: 'done',
+        outputPath,
+        metadata: { longAudio: metadata },
+      }),
+    ]);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: '我的作品' }));
+
+    expect(await screen.findByLabelText('作品视频 long-work')).toHaveAttribute(
+      'src',
+      `smo-media://media/${encodeURIComponent(outputPath)}`,
+    );
+    expect(screen.getAllByLabelText(/^作品视频 /)).toHaveLength(1);
+    expect(screen.queryByLabelText(/作品视频 .*segment/)).not.toBeInTheDocument();
+    expect(smo.files.mediaUrl).not.toHaveBeenCalledWith(
+      'G:\\output\\SMO-H3\\long-work\\segments\\000.mp4',
+    );
+  });
+
   test('uses speech and image 作品 fallback titles without an unknown avatar', async () => {
     smo.works.list.mockResolvedValue([
       createWork({ id: 'speech-work', avatarId: null, mode: 'speech' }),
@@ -4821,6 +4971,73 @@ describe('works and settings', () => {
     const bar = await screen.findByRole('progressbar', { name: '生成进度 running-work' });
     expect(bar).toHaveAttribute('aria-valuenow', '50');
     expect(screen.getByText('50%')).toBeInTheDocument();
+  });
+
+  test('shows the current long-audio segment and real aggregate progress', async () => {
+    smo.works.list.mockResolvedValue([
+      createWork({
+        id: 'long-progress',
+        mode: 'audio',
+        status: 'running',
+        metadata: {
+          progress: { value: 1.5, max: 4 },
+          execution: {
+            stage: 'sampling',
+            updatedAt: '2026-10-26T08:02:00.000Z',
+            lastProgressAt: '2026-10-26T08:02:00.000Z',
+          },
+          longAudio: createLongAudioMetadata('sampling', 1),
+        },
+      }),
+    ]);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: '我的作品' }));
+
+    const bar = await screen.findByRole('progressbar', { name: '生成进度 long-progress' });
+    expect(bar).toHaveAttribute('aria-valuenow', '38');
+    expect(bar).toHaveAttribute('aria-description', expect.stringContaining('第2/4段'));
+    expect(screen.getByText('38%')).toBeInTheDocument();
+    expect(screen.getByText(/第2\/4段/)).toBeInTheDocument();
+  });
+
+  test('shows real long-audio phases without inventing percentages', async () => {
+    const phases = [
+      { phase: 'local-queued' as const, text: '本地排队中', currentSegment: 0 },
+      { phase: 'uploading' as const, text: '正在上传素材', currentSegment: 0 },
+      { phase: 'backend-queued' as const, text: '等待 ComfyUI', currentSegment: 0 },
+      { phase: 'sampling' as const, text: '正在采样生成', currentSegment: 1 },
+      { phase: 'segment-finalizing' as const, text: '正在分段收尾', currentSegment: 2 },
+      { phase: 'assembling' as const, text: '正在合成最终视频', currentSegment: null },
+    ];
+    smo.works.list.mockResolvedValue(
+      phases.map(({ phase, currentSegment }, index) =>
+        createWork({
+          id: `long-phase-${phase}`,
+          mode: 'audio',
+          status: 'running',
+          createdAt: new Date(Date.now() - (index + 1) * 1_000).toISOString(),
+          metadata: {
+            execution: {
+              stage: 'finalizing',
+              updatedAt: new Date().toISOString(),
+              lastProgressAt: new Date().toISOString(),
+            },
+            longAudio: createLongAudioMetadata(phase, currentSegment),
+          },
+        }),
+      ),
+    );
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: '我的作品' }));
+
+    for (const { phase, text } of phases) {
+      expect(await screen.findByText(text)).toBeInTheDocument();
+      expect(
+        screen.getByRole('progressbar', { name: `生成进度 long-phase-${phase}` }),
+      ).not.toHaveAttribute('aria-valuenow');
+    }
+    expect(screen.getByText(/第3\/4段/)).toBeInTheDocument();
+    expect(screen.queryByText(/\d+%/)).not.toBeInTheDocument();
   });
 
   test('shows real execution stages, queue position and elapsed time for active works', async () => {

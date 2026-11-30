@@ -112,6 +112,29 @@ export function AudioDigitalHumanForm({
     audioSeconds !== null && Number.isFinite(trimStart) && trimStart >= 0
       ? audioSeconds - trimStart
       : null;
+  const selectedClipSeconds =
+    audioSeconds !== null &&
+    Number.isFinite(audioSeconds) &&
+    audioSeconds > 0 &&
+    remainingSeconds !== null &&
+    Number.isFinite(remainingSeconds) &&
+    remainingSeconds > 0
+      ? duration === ''
+        ? remainingSeconds
+        : duration
+      : null;
+  const validClipSeconds =
+    selectedClipSeconds !== null &&
+    Number.isFinite(selectedClipSeconds) &&
+    selectedClipSeconds > 0 &&
+    audioSeconds !== null &&
+    trimStart + selectedClipSeconds <= audioSeconds + 0.001
+      ? selectedClipSeconds
+      : null;
+  const longAudioSegmentCount =
+    validClipSeconds !== null && validClipSeconds > 12
+      ? Math.ceil(validClipSeconds / 12)
+      : null;
 
   const skillDescription =
     skill === 'auto'
@@ -230,7 +253,7 @@ export function AudioDigitalHumanForm({
     try {
       const result = await window.smo.llm.polish({
         text,
-        duration: clip.duration,
+        duration: Math.min(clip.duration, 12),
         imageCount: 1,
         mode: 'ref2va',
         referenceLabels: ['<Picture 1>', '<Audio 1>'],
@@ -393,6 +416,12 @@ export function AudioDigitalHumanForm({
       />
       {audioPath && audioSeconds !== null && (
         <p className="audio-duration">音频时长：{audioSeconds.toFixed(2)} 秒</p>
+      )}
+      {validClipSeconds !== null && longAudioSegmentCount !== null && (
+        <p className="skill-description">
+          将自动分 {longAudioSegmentCount} 段生成，最终总时长{' '}
+          {(validClipSeconds + 2).toFixed(2)} 秒（含 2 秒定格）
+        </p>
       )}
       {audioUrl && (
         <audio

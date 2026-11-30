@@ -4,10 +4,11 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { Store } from '../../src/main/store';
 import { WorkService, type WorkServiceOptions } from '../../src/main/works';
+import type { LongAudioWorkMetadata } from '../../src/shared/types';
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -57,6 +58,41 @@ interface Harness {
   store: Store;
   service: WorkService;
   avatarId: string;
+}
+
+function createLongAudioMetadata(
+  segmentPaths: string[],
+  outputPath: string | null,
+): LongAudioWorkMetadata {
+  return {
+    version: 1,
+    planHash: 'plan-hash',
+    plan: {
+      trimStartMs: 0,
+      sourceDurationMs: segmentPaths.length * 12_000,
+      finalDurationMs: segmentPaths.length * 12_000 + 2_000,
+      segmentCount: segmentPaths.length,
+      segments: segmentPaths.map((_, index) => ({
+        index,
+        startMs: index * 12_000,
+        durationMs: 12_000,
+        tailMs: index === segmentPaths.length - 1 ? 2_000 : 0,
+      })),
+    },
+    segments: segmentPaths.map((segmentPath, index) => ({
+      index,
+      start: index * 12_000,
+      duration: 12_000,
+      tail: index === segmentPaths.length - 1 ? 2_000 : 0,
+      status: 'done',
+      promptId: `prompt-${index}`,
+      outputPath: segmentPath,
+      error: null,
+    })),
+    currentSegment: null,
+    phase: 'done',
+    assembly: { status: 'done', outputPath, error: null },
+  };
 }
 
 const harnesses: Harness[] = [];
@@ -189,6 +225,117 @@ describe('WorkService.deleteWork', () => {
     expect(existsSync(nonAssetFile)).toBe(true);
     expect(existsSync(nestedAsset)).toBe(true);
     expect(store.getWork(done.id)).toBeNull();
+  });
+
+  test('deletes a long-audio final output and only its own managed segment directory', async () => {
+    const { directory, outputDirectory, store, service } = await createHarness();
+    const workId = 'long-work';
+    const retryId = 'retry-work';
+    const workDirectory = join(outputDirectory, 'SMO-H3', workId);
+    const segmentDirectory = join(workDirectory, 'segments');
+    const retrySegmentDirectory = join(outputDirectory, 'SMO-H3', retryId, 'segments');
+    const outputPath = join(workDirectory, 'final.mp4');
+    const segmentPaths = [
+      join(segmentDirectory, '000.mp4'),
+      join(segmentDirectory, '001.mp4'),
+    ];
+    const retrySegmentPath = join(retrySegmentDirectory, '000.mp4');
+    const sourceAudio = join(directory, 'source.wav');
+    const avatarPhoto = join(directory, 'photo.png');
+    await mkdir(segmentDirectory, { recursive: true });
+    await mkdir(retrySegmentDirectory, { recursive: true });
+    await Promise.all(
+      [outputPath, ...segmentPaths, retrySegmentPath, sourceAudio, avatarPhoto].map(
+        async (filePath) => writeFile(filePath, 'media'),
+      ),
+    );
+    store.addWork({
+      id: workId,
+      avatarId: null,
+      mode: 'audio',
+      outputPath,
+      status: 'done',
+      metadata: { longAudio: createLongAudioMetadata(segmentPaths, outputPath) },
+    });
+    store.addWork({
+      id: retryId,
+      avatarId: null,
+      mode: 'audio',
+      outputPath: join(outputDirectory, 'SMO-H3', retryId, 'final.mp4'),
+      status: 'running',
+      metadata: { retryOf: workId },
+    });
+
+    await service.deleteWork(workId);
+
+    expect(existsSync(outputPath)).toBe(false);
+    expect(existsSync(segmentDirectory)).toBe(false);
+    expect(existsSync(retrySegmentPath)).toBe(true);
+    expect(existsSync(sourceAudio)).toBe(true);
+    expect(existsSync(avatarPhoto)).toBe(true);
+    expect(store.getWork(workId)).toBeNull();
+    expect(store.getWork(retryId)).not.toBeNull();
+  });
+
+  test('ignores escaping long-audio metadata paths when deleting managed output', async () => {
+    const { directory, outputDirectory, store, service } = await createHarness();
+    const workId = 'metadata-escape';
+    const outputPath = join(outputDirectory, 'SMO-H3', workId, 'final.mp4');
+    const outsideAsset = join(directory, 'outside.mp4');
+    await mkdir(dirname(outputPath), { recursive: true });
+    await writeFile(outputPath, 'final');
+    await writeFile(outsideAsset, 'must survive');
+    store.addWork({
+      id: workId,
+      avatarId: null,
+      mode: 'audio',
+      outputPath,
+      status: 'done',
+      metadata: {
+        longAudio: createLongAudioMetadata([outsideAsset], outsideAsset),
+      },
+    });
+
+    await service.deleteWork(workId);
+
+    expect(existsSync(outputPath)).toBe(false);
+    expect(existsSync(outsideAsset)).toBe(true);
+    expect(store.getWork(workId)).toBeNull();
+  });
+
+  test('refuses a linked managed segment directory before deleting the final output', async () => {
+    const { directory, outputDirectory, store, service } = await createHarness();
+    const workId = 'linked-segments';
+    const workDirectory = join(outputDirectory, 'SMO-H3', workId);
+    const segmentDirectory = join(workDirectory, 'segments');
+    const outputPath = join(workDirectory, 'final.mp4');
+    const outsideDirectory = join(directory, 'outside-segments');
+    const outsideAsset = join(outsideDirectory, '000.mp4');
+    await mkdir(workDirectory, { recursive: true });
+    await mkdir(outsideDirectory);
+    await writeFile(outputPath, 'final');
+    await writeFile(outsideAsset, 'must survive');
+    await symlink(
+      outsideDirectory,
+      segmentDirectory,
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    store.addWork({
+      id: workId,
+      avatarId: null,
+      mode: 'audio',
+      outputPath,
+      status: 'done',
+      metadata: { longAudio: createLongAudioMetadata([outsideAsset], outputPath) },
+    });
+
+    await expect(service.deleteWork(workId)).rejects.toThrow(
+      /segment|symbolic link|output directory/i,
+    );
+
+    expect(existsSync(outputPath)).toBe(true);
+    expect(existsSync(outsideAsset)).toBe(true);
+    expect(store.getWork(workId)).not.toBeNull();
   });
 
   test('deletes a failed work record with a null output path when no output matches', async () => {
