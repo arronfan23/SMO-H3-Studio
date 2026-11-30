@@ -500,3 +500,62 @@ describeWithRealFFmpeg('assembleLongAudioVideo', () => {
     ).toEqual([]);
   });
 });
+
+describe('assembleLongAudioVideo cancellation', () => {
+  test('passes AbortSignal to FFmpeg and removes partial output after abort', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'smo-video-assembly-abort-'));
+    try {
+      const segment = join(root, 'segment.mp4');
+      const sourceAudio = join(root, 'source.wav');
+      const outputPath = join(root, 'assembled.mp4');
+      await Promise.all([
+        writeFile(segment, 'segment'),
+        writeFile(sourceAudio, 'audio'),
+      ]);
+      const controller = new AbortController();
+      let receivedSignal: AbortSignal | undefined;
+      let executorActive = 0;
+      const execute = vi.fn(async (
+        _filePath: string,
+        args: string[],
+        options: { signal?: AbortSignal },
+      ) => {
+        executorActive += 1;
+        receivedSignal = options.signal;
+        await writeFile(args.at(-1)!, 'partial-output');
+        return new Promise<{ stdout: string; stderr: string }>((_resolve, reject) => {
+          const timer = setTimeout(() => {
+            executorActive -= 1;
+            reject(new Error('executor did not receive abort'));
+          }, 100);
+          options.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            executorActive -= 1;
+            reject(new Error('executor aborted'));
+          }, { once: true });
+        });
+      });
+
+      const pending = assembleLongAudioVideo(
+        {
+          segmentPaths: [segment],
+          sourceAudioPath: sourceAudio,
+          plan: planAudio({ trimStartMs: 0, durationMs: 1_000 }),
+          outputPath,
+          ffmpegPath: FFMPEG_PATH,
+        },
+        { execute, signal: controller.signal },
+      );
+      await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(1));
+      controller.abort();
+      await expect(pending).rejects.toThrow(/executor aborted|did not receive abort/i);
+
+      expect(receivedSignal).toBe(controller.signal);
+      expect(executorActive).toBe(0);
+      await expectNoFile(outputPath);
+      expect((await readdir(root)).filter((name) => name.includes('.tmp.'))).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

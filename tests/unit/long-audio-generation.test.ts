@@ -1,6 +1,6 @@
 // @vitest-environment node
 
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,6 +31,31 @@ import type {
   Work,
   WorkStatus,
 } from '../../src/shared/types';
+
+const { finalStatControl } = vi.hoisted(() => ({
+  finalStatControl: {
+    path: '',
+    started: undefined as (() => void) | undefined,
+    wait: undefined as Promise<void> | undefined,
+  },
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    stat: (async (
+      path: Parameters<typeof actual.stat>[0],
+      options?: Parameters<typeof actual.stat>[1],
+    ) => {
+      if (finalStatControl.path === String(path)) {
+        finalStatControl.started?.();
+        await finalStatControl.wait;
+      }
+      return actual.stat(path, options);
+    }) as typeof actual.stat,
+  };
+});
 
 interface Deferred<T = void> {
   promise: Promise<T>;
@@ -206,10 +231,16 @@ async function createHarness(
     durationReader: options.durationReader ?? (async () => 500),
     ffmpegPath: options.ffmpegPath,
     modelDirectory: options.modelDirectory,
-    longAudioAssembler: async (input: AssembleLongAudioVideoInput) => {
+    longAudioAssembler: async (
+      input: AssembleLongAudioVideoInput,
+      assemblyOptions?: { signal?: AbortSignal },
+    ) => {
       assemblyCalls.push(input);
       await options.beforeAssembly?.(input);
-      await assembleLongAudioVideo(input, { execute: assemblyExecute });
+      await assembleLongAudioVideo(input, {
+        ...assemblyOptions,
+        execute: assemblyExecute,
+      });
     },
   });
   const retryWork = createRetryHandler({ store, mediaRegistry, startGeneration });
@@ -265,6 +296,9 @@ function longAudio(work: Work): LongAudioWorkMetadata {
 }
 
 afterEach(async () => {
+  finalStatControl.path = '';
+  finalStatControl.started = undefined;
+  finalStatControl.wait = undefined;
   for (const cleanup of cleanups.splice(0).reverse()) {
     await cleanup();
   }
@@ -523,6 +557,35 @@ describe('long audio resume and failures', () => {
     expect(harness.comfy.submissions).toHaveLength(6);
   });
 
+  test('rejects a previous segment path outside its managed work and index', async () => {
+    const harness = await createHarness();
+    harness.comfy.failAtSubmission = 2;
+    const original = await harness.startGeneration(harness.request);
+    const failed = await waitForWork(harness.store, original.id, 'failed');
+    const foreignPath = join(harness.directory, 'other-work.mp4');
+    await writeFile(foreignPath, 'foreign-video');
+    const metadata = failed.metadata!;
+    metadata.longAudio = longAudio(failed);
+    metadata.longAudio.segments[1].outputPath = foreignPath;
+    harness.store.updateWork(original.id, { metadata });
+    harness.comfy.failAtSubmission = undefined;
+
+    const retry = await harness.retryWork(original.id);
+    const retried = await waitForWork(harness.store, retry.id, 'done');
+    const retriedMetadata = longAudio(retried);
+
+    expect(harness.comfy.submissions).toHaveLength(5);
+    expect(await readFile(retriedMetadata.segments[0].outputPath!, 'utf8')).toBe(
+      'video-prompt-1',
+    );
+    expect(await readFile(retriedMetadata.segments[1].outputPath!, 'utf8')).toBe(
+      'video-prompt-4',
+    );
+    expect(await readFile(retriedMetadata.segments[1].outputPath!, 'utf8')).not.toBe(
+      'foreign-video',
+    );
+  });
+
   test('cancels only the active segment, starts no later segment, and releases the parent lock', async () => {
     const harness = await createHarness();
     const gate = deferred();
@@ -549,6 +612,66 @@ describe('long audio resume and failures', () => {
       'pending',
     ]);
     await vi.waitFor(() => expect(harness.jobCoordinator.activeCount).toBe(0));
+  });
+
+  test('does not finish when cancellation lands during final output validation', async () => {
+    const harness = await createHarness();
+    const finalStatStarted = deferred();
+    const finalStatGate = deferred();
+    finalStatControl.started = () => finalStatStarted.resolve();
+    finalStatControl.wait = finalStatGate.promise;
+    cleanups.push(() => finalStatGate.resolve());
+
+    const { id } = await harness.startGeneration(harness.request);
+    finalStatControl.path = join(harness.outputDirectory, 'SMO-H3', id, 'final.mp4');
+    await finalStatStarted.promise;
+    await harness.jobCoordinator.cancelActive();
+    finalStatGate.resolve();
+    const work = await waitForWork(harness.store, id, 'failed');
+
+    expect(work.error).toBe('Generation cancelled');
+    expect(work.outputPath).toBeNull();
+    expect(longAudio(work).assembly.status).toBe('failed');
+  });
+
+  test('aborts FFmpeg, removes temporary output, and releases the parent lock', async () => {
+    const assemblyStarted = deferred();
+    let executorActive = 0;
+    let abortReceived = false;
+    const harness = await createHarness({
+      assemblyExecute: async (_filePath, args, executeOptions) => {
+        executorActive += 1;
+        await writeFile(args.at(-1)!, 'partial-output');
+        assemblyStarted.resolve();
+        return new Promise((_resolve, reject) => {
+          const timer = setTimeout(() => {
+            executorActive -= 1;
+            reject(new Error('FFmpeg executor did not receive abort'));
+          }, 100);
+          executeOptions.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            abortReceived = true;
+            executorActive -= 1;
+            reject(new Error('FFmpeg aborted'));
+          }, { once: true });
+        });
+      },
+    });
+
+    const { id } = await harness.startGeneration(harness.request);
+    await assemblyStarted.promise;
+    await harness.jobCoordinator.cancelActive();
+    const work = await waitForWork(harness.store, id, 'failed');
+
+    expect(abortReceived).toBe(true);
+    expect(executorActive).toBe(0);
+    expect(work.error).toBe('Generation cancelled');
+    expect(work.outputPath).toBeNull();
+    expect(longAudio(work).assembly.status).toBe('failed');
+    await vi.waitFor(() => expect(harness.jobCoordinator.activeCount).toBe(0));
+    const workDirectory = join(harness.outputDirectory, 'SMO-H3', id);
+    expect((await readdir(workDirectory)).filter((name) => name.includes('.tmp.'))).toEqual([]);
+    await expect(readFile(join(workDirectory, 'final.mp4'), 'utf8')).rejects.toThrow();
   });
 
   test('rejects a damaged segment output without submitting the next segment', async () => {
@@ -602,5 +725,37 @@ describe('long audio resume and failures', () => {
       error: expect.stringMatching(/ffmpeg exploded/i),
     });
     await vi.waitFor(() => expect(harness.jobCoordinator.activeCount).toBe(0));
+  });
+
+  test('reuses every valid segment with zero new prompts after an assembly-only failure', async () => {
+    let failAssembly = true;
+    const harness = await createHarness({
+      assemblyExecute: async (_filePath, args) => {
+        if (failAssembly) throw new Error('assembly-only failure');
+        await writeFile(args.at(-1)!, 'assembled-after-retry');
+        return { stdout: '', stderr: '' };
+      },
+    });
+    const original = await harness.startGeneration(harness.request);
+    const failed = await waitForWork(harness.store, original.id, 'failed');
+    expect(longAudio(failed).segments.map((segment) => segment.status)).toEqual([
+      'done',
+      'done',
+      'done',
+    ]);
+    expect(harness.comfy.submissions).toHaveLength(3);
+    failAssembly = false;
+
+    const retry = await harness.retryWork(original.id);
+    const retried = await waitForWork(harness.store, retry.id, 'done');
+
+    expect(harness.comfy.submissions).toHaveLength(3);
+    expect(harness.assemblyCalls).toHaveLength(2);
+    expect(longAudio(retried).segments.map((segment) => segment.status)).toEqual([
+      'done',
+      'done',
+      'done',
+    ]);
+    expect(await readFile(retried.outputPath!, 'utf8')).toBe('assembled-after-retry');
   });
 });

@@ -20,6 +20,7 @@ export interface AssembleLongAudioVideoInput {
 export interface VideoAssemblyExecutorOptions {
   timeout: number;
   windowsHide: boolean;
+  signal?: AbortSignal;
 }
 
 export interface VideoAssemblyExecutor {
@@ -33,6 +34,7 @@ export interface VideoAssemblyExecutor {
 export interface AssembleLongAudioVideoOptions {
   execute?: VideoAssemblyExecutor;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 const defaultExecute: VideoAssemblyExecutor = async (
@@ -166,6 +168,7 @@ export async function assembleLongAudioVideo(
     await execute(input.ffmpegPath, [...args, temporaryPath], {
       timeout: options.timeoutMs ?? DEFAULT_FFMPEG_TIMEOUT_MS,
       windowsHide: true,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
   } catch (error) {
     await rm(temporaryPath, { force: true }).catch(() => undefined);

@@ -31,7 +31,10 @@ import {
   WORKFLOW_NODES,
   WORKFLOW_PATHS,
 } from '../shared/workflow-nodes';
-import type { AssembleLongAudioVideoInput } from './video-assembly';
+import type {
+  AssembleLongAudioVideoInput,
+  AssembleLongAudioVideoOptions,
+} from './video-assembly';
 import type {
   GenerationRequest,
   GenerationStartResult,
@@ -84,7 +87,10 @@ export interface GenerationHandlerOptions {
   removeFile?: typeof rm;
   cleanupErrorReporter?: (error: unknown) => void;
   progressErrorReporter?: (error: unknown) => void;
-  longAudioAssembler?: (input: AssembleLongAudioVideoInput) => Promise<void>;
+  longAudioAssembler?: (
+    input: AssembleLongAudioVideoInput,
+    options?: AssembleLongAudioVideoOptions,
+  ) => Promise<void>;
   ffmpegPath?: string | (() => string);
   modelDirectory?: string | (() => string);
 }
@@ -545,6 +551,7 @@ export function createGenerationHandler(
       cancelRequested: false,
       cleanupSent: false,
     };
+    let longAudioAbortController: AbortController | undefined;
     let submittedPromptId: string | undefined;
     const throwIfCancelled = (): void => {
       if (execution.cancelRequested) {
@@ -713,6 +720,7 @@ export function createGenerationHandler(
           Math.max(1, request.steps - 1),
         );
         if (request.mode === 'audio' && longAudioPlan !== undefined) {
+          longAudioAbortController = new AbortController();
           const outputPath = await runLongAudioGeneration({
             request: request as VideoGenerationRequest & { mode: 'audio' },
             workId,
@@ -732,6 +740,7 @@ export function createGenerationHandler(
             copyFile: copy,
             assemble: options.longAudioAssembler,
             ffmpegPath: options.ffmpegPath,
+            signal: longAudioAbortController.signal,
             throwIfCancelled,
             interruptIfRequested,
             onPromptSubmitted: notePromptSubmitted,
@@ -865,6 +874,7 @@ export function createGenerationHandler(
           run,
           cancel: async () => {
             execution.cancelRequested = true;
+            longAudioAbortController?.abort();
             await interruptIfRequested();
           },
         })

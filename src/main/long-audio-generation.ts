@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { copyFile, mkdir, stat } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { copyFile, mkdir, realpath, stat } from 'node:fs/promises';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   ComfyClient,
   ComfyExecutionUpdate,
@@ -18,6 +18,7 @@ import { applySparkAcceleration } from './spark-acceleration';
 import {
   assembleLongAudioVideo,
   type AssembleLongAudioVideoInput,
+  type AssembleLongAudioVideoOptions,
 } from './video-assembly';
 import { patchWorkflow } from '../shared/workflow';
 import { WORKFLOW_NODES, WORKFLOW_PATHS } from '../shared/workflow-nodes';
@@ -180,8 +181,12 @@ export interface RunLongAudioGenerationInput extends LongAudioGenerationCallback
     'submit' | 'waitForCompletion' | 'history'
   >;
   copyFile?: typeof copyFile;
-  assemble?: (input: AssembleLongAudioVideoInput) => Promise<void>;
+  assemble?: (
+    input: AssembleLongAudioVideoInput,
+    options?: AssembleLongAudioVideoOptions,
+  ) => Promise<void>;
   ffmpegPath?: string | (() => string);
+  signal?: AbortSignal;
 }
 
 function errorMessage(error: unknown): string {
@@ -224,6 +229,61 @@ function defaultFfmpegPath(): string {
   return DEFAULT_FFPROBE_PATH.replace(/ffprobe\.exe$/i, 'ffmpeg.exe');
 }
 
+function managedSegmentDirectory(
+  outputDirectory: string,
+  workId: string,
+): string {
+  return join(outputDirectory, 'SMO-H3', workId, 'segments');
+}
+
+function managedSegmentPath(
+  outputDirectory: string,
+  workId: string,
+  index: number,
+): string {
+  return join(
+    managedSegmentDirectory(outputDirectory, workId),
+    `${String(index).padStart(3, '0')}.mp4`,
+  );
+}
+
+function isContainedPath(root: string, candidate: string): boolean {
+  const relativePath = relative(root, candidate);
+  return (
+    relativePath.length > 0 &&
+    relativePath !== '..' &&
+    !relativePath.startsWith(`..${sep}`) &&
+    !isAbsolute(relativePath)
+  );
+}
+
+async function isManagedPreviousSegmentPath(
+  outputDirectory: string,
+  previousWorkId: string,
+  index: number,
+  candidate: string,
+): Promise<boolean> {
+  const expected = managedSegmentPath(outputDirectory, previousWorkId, index);
+  if (resolve(candidate) !== resolve(expected)) return false;
+
+  const outputRoot = join(outputDirectory, 'SMO-H3');
+  const previousRoot = managedSegmentDirectory(outputDirectory, previousWorkId);
+  try {
+    const [realOutputRoot, realPreviousRoot, realCandidate] = await Promise.all([
+      realpath(outputRoot),
+      realpath(previousRoot),
+      realpath(candidate),
+    ]);
+    return (
+      isContainedPath(realOutputRoot, realPreviousRoot) &&
+      isContainedPath(realPreviousRoot, realCandidate) &&
+      resolve(realCandidate) === resolve(join(realPreviousRoot, basename(expected)))
+    );
+  } catch {
+    return false;
+  }
+}
+
 function isMatchingCompletedSegment(
   segment: LongAudioSegmentMetadata | undefined,
   planned: LongAudioPlan['segments'][number],
@@ -252,11 +312,9 @@ export async function runLongAudioGeneration(
 ): Promise<string> {
   const copy = input.copyFile ?? copyFile;
   const metadata = createLongAudioWorkMetadata(input.plan, input.planHash);
-  const segmentDirectory = join(
+  const segmentDirectory = managedSegmentDirectory(
     input.outputDirectory,
-    'SMO-H3',
     input.workId,
-    'segments',
   );
   const finalOutputPath = join(
     input.outputDirectory,
@@ -265,7 +323,7 @@ export async function runLongAudioGeneration(
     'final.mp4',
   );
   const segmentPath = (index: number): string =>
-    join(segmentDirectory, `${String(index).padStart(3, '0')}.mp4`);
+    managedSegmentPath(input.outputDirectory, input.workId, index);
   const persist = (
     stage?: WorkExecutionState['stage'],
     queuePosition?: number,
@@ -279,11 +337,24 @@ export async function runLongAudioGeneration(
 
   await mkdir(segmentDirectory, { recursive: true });
   let completed = 0;
+  const previousWorkId = input.previousWork?.id;
   const previous = input.previousWork?.metadata?.longAudio;
-  if (previous?.version === 1 && previous.planHash === input.planHash) {
+  if (
+    previousWorkId !== undefined &&
+    previous?.version === 1 &&
+    previous.planHash === input.planHash
+  ) {
     for (const planned of input.plan.segments) {
       const oldSegment = previous.segments?.[planned.index];
       if (!isMatchingCompletedSegment(oldSegment, planned)) break;
+      if (!(await isManagedPreviousSegmentPath(
+        input.outputDirectory,
+        previousWorkId,
+        planned.index,
+        oldSegment.outputPath,
+      ))) {
+        break;
+      }
       try {
         await assertVideoFile(
           oldSegment.outputPath,
@@ -414,9 +485,10 @@ export async function runLongAudioGeneration(
       ffmpegPath: typeof input.ffmpegPath === 'function'
         ? input.ffmpegPath()
         : input.ffmpegPath ?? defaultFfmpegPath(),
-    });
+    }, { signal: input.signal });
     input.throwIfCancelled();
     await assertVideoFile(finalOutputPath, 'Assembled video');
+    input.throwIfCancelled();
     metadata.assembly = {
       status: 'done',
       outputPath: finalOutputPath,
