@@ -14,6 +14,7 @@ let mainWindow: BrowserWindow | undefined;
 let mainWindowCreation: Promise<BrowserWindow> | undefined;
 let trayController: TrayController | undefined;
 let tray: Tray | undefined;
+let pendingSecondInstanceWake = false;
 
 function getWindowOptions() {
   return createWindowOptions({
@@ -63,25 +64,11 @@ function createMainWindow(): Promise<BrowserWindow> {
 }
 
 function restoreMainWindow(): void {
-  const opening = trayController?.open();
-  if (opening) {
-    void opening.catch(reportRendererLoadFailure);
+  if (!trayController) {
+    pendingSecondInstanceWake = true;
     return;
   }
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.show();
-    mainWindow.focus();
-    return;
-  }
-
-  void createMainWindow()
-    .then((window) => {
-      if (!window.isDestroyed()) {
-        window.show();
-        window.focus();
-      }
-    })
-    .catch(reportRendererLoadFailure);
+  void trayController.open().catch(reportRendererLoadFailure);
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -120,6 +107,10 @@ if (!app.requestSingleInstanceLock()) {
         onQuit: () => app.quit(),
         onError: reportRendererLoadFailure,
       });
+      if (pendingSecondInstanceWake) {
+        pendingSecondInstanceWake = false;
+        restoreMainWindow();
+      }
 
       let isQuitting = false;
       let allowQuit = false;

@@ -90,11 +90,11 @@ type AppListener = (event: AppEvent) => void;
 
 function createMainProcessHarness({
   hasSingleInstanceLock = true,
-  beforeCreateWindow,
+  beforeRegisterIpc,
   afterCreateWindow,
 }: {
   hasSingleInstanceLock?: boolean;
-  beforeCreateWindow?: Promise<void>;
+  beforeRegisterIpc?: Promise<void>;
   afterCreateWindow?: Promise<void>;
 } = {}) {
   vi.resetModules();
@@ -178,13 +178,17 @@ function createMainProcessHarness({
   const bootstrapApplication = vi.fn(
     async ({ createMainWindow }: { createMainWindow: () => Promise<void> }) => {
       startupOrder.push('bootstrap');
-      await beforeCreateWindow;
+      await beforeRegisterIpc;
+      startupOrder.push('registerIpc');
       await createMainWindow();
       await afterCreateWindow;
       return { close };
     },
   );
   const registerPrivilegedMediaScheme = vi.fn();
+  const loadRenderer = vi.fn(async () => {
+    startupOrder.push('loadRenderer');
+  });
 
   vi.doMock('electron', () => ({
     app,
@@ -200,7 +204,7 @@ function createMainProcessHarness({
   }));
   vi.doMock('../../src/main/renderer', () => ({
     createRendererLoadFailureMessage: vi.fn(() => 'renderer failed'),
-    loadRenderer: vi.fn(async () => undefined),
+    loadRenderer,
     selectRendererTarget: vi.fn(() => ({})),
   }));
   vi.doMock('../../src/main/window-options', () => ({
@@ -225,6 +229,7 @@ function createMainProcessHarness({
     trays,
     bootstrapApplication,
     registerPrivilegedMediaScheme,
+    loadRenderer,
     loadIndex: () => import('../../src/main/index'),
     cleanup: () => {
       vi.doUnmock('electron');
@@ -486,7 +491,7 @@ describe('main process single instance and quit wiring', () => {
     }
   });
 
-  test('shows and focuses an existing window before the tray is initialized', async () => {
+  test('defers an existing-window wake until tray initialization', async () => {
     const bootstrapFinish = createDeferred<void>();
     const harness = createMainProcessHarness({
       afterCreateWindow: bootstrapFinish.promise,
@@ -500,20 +505,25 @@ describe('main process single instance and quit wiring', () => {
       harness.emitSecondInstance();
 
       const window = harness.allWindows[0];
-      expect(window.show).toHaveBeenCalledTimes(1);
-      expect(window.focus).toHaveBeenCalledTimes(1);
-      expect(harness.bootstrapApplication).toHaveBeenCalledTimes(1);
+      expect(window.show).not.toHaveBeenCalled();
+      expect(window.focus).not.toHaveBeenCalled();
       bootstrapFinish.resolve(undefined);
+      await vi.waitFor(() => {
+        expect(window.show).toHaveBeenCalledTimes(1);
+        expect(window.focus).toHaveBeenCalledTimes(1);
+      });
+      expect(harness.trays).toHaveLength(1);
+      expect(harness.bootstrapApplication).toHaveBeenCalledTimes(1);
     } finally {
       bootstrapFinish.resolve(undefined);
       harness.cleanup();
     }
   });
 
-  test('shares one window and bootstrap across early consecutive wakeups', async () => {
-    const bootstrapWindow = createDeferred<void>();
+  test('coalesces early wakeups without creating windows before IPC registration', async () => {
+    const ipcRegistration = createDeferred<void>();
     const harness = createMainProcessHarness({
-      beforeCreateWindow: bootstrapWindow.promise,
+      beforeRegisterIpc: ipcRegistration.promise,
     });
 
     try {
@@ -526,16 +536,60 @@ describe('main process single instance and quit wiring', () => {
       harness.emitSecondInstance();
       harness.emitSecondInstance();
 
-      await vi.waitFor(() => expect(harness.allWindows).toHaveLength(1));
-      bootstrapWindow.resolve(undefined);
+      expect(harness.allWindows).toHaveLength(0);
+      expect(harness.loadRenderer).not.toHaveBeenCalled();
+
+      ipcRegistration.resolve(undefined);
       await vi.waitFor(() => expect(harness.trays).toHaveLength(1));
 
       expect(harness.allWindows).toHaveLength(1);
-      expect(harness.allWindows[0].show).toHaveBeenCalled();
-      expect(harness.allWindows[0].focus).toHaveBeenCalled();
+      expect(harness.allWindows[0].show).toHaveBeenCalledTimes(1);
+      expect(harness.allWindows[0].focus).toHaveBeenCalledTimes(1);
+      expect(harness.loadRenderer).toHaveBeenCalledTimes(1);
       expect(harness.bootstrapApplication).toHaveBeenCalledTimes(1);
     } finally {
-      bootstrapWindow.resolve(undefined);
+      ipcRegistration.resolve(undefined);
+      harness.cleanup();
+    }
+  });
+
+  test('loads the renderer after IPC registration and reuses the ready window', async () => {
+    const ipcRegistration = createDeferred<void>();
+    const harness = createMainProcessHarness({
+      beforeRegisterIpc: ipcRegistration.promise,
+    });
+
+    try {
+      await harness.loadIndex();
+      await vi.waitFor(() =>
+        expect(harness.bootstrapApplication).toHaveBeenCalledTimes(1),
+      );
+
+      harness.emitSecondInstance();
+
+      expect(harness.allWindows).toHaveLength(0);
+      expect(harness.loadRenderer).not.toHaveBeenCalled();
+
+      ipcRegistration.resolve(undefined);
+      await vi.waitFor(() => expect(harness.trays).toHaveLength(1));
+
+      const window = harness.allWindows[0];
+      const ipcOrder = harness.startupOrder.indexOf('registerIpc');
+      const rendererOrder = harness.startupOrder.indexOf('loadRenderer');
+      expect(ipcOrder).toBeGreaterThanOrEqual(0);
+      expect(rendererOrder).toBeGreaterThan(ipcOrder);
+      expect(window.show).toHaveBeenCalledTimes(1);
+      expect(window.focus).toHaveBeenCalledTimes(1);
+
+      harness.emitSecondInstance();
+
+      expect(window.show).toHaveBeenCalledTimes(2);
+      expect(window.focus).toHaveBeenCalledTimes(2);
+      expect(harness.allWindows).toHaveLength(1);
+      expect(harness.loadRenderer).toHaveBeenCalledTimes(1);
+      expect(harness.bootstrapApplication).toHaveBeenCalledTimes(1);
+    } finally {
+      ipcRegistration.resolve(undefined);
       harness.cleanup();
     }
   });
