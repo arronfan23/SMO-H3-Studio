@@ -29,7 +29,7 @@
 
 **文件：** `src/main/index.ts`、`tests/unit/tray.test.ts`
 
-- [ ] **步骤 1：编写进程锁失败测试**
+- [x] **步骤 1：编写进程锁失败测试**
 
 在 `main process quit wiring` 的 Electron app mock 中增加 `requestSingleInstanceLock`、`on` 事件注册和 `quit` 记录。新增两个用例：
 
@@ -53,13 +53,13 @@ test('second-instance event restores the existing tray window without another bo
 });
 ```
 
-- [ ] **步骤 2：运行测试确认锁缺失**
+- [x] **步骤 2：运行测试确认锁缺失**
 
 运行：`npx vitest run tests/unit/tray.test.ts --reporter=dot`
 
 预期：FAIL，第二进程仍执行 bootstrap，且没有 `second-instance` 唤醒行为。
 
-- [ ] **步骤 3：实现单实例引导**
+- [x] **步骤 3：实现单实例引导**
 
 ```ts
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
@@ -82,7 +82,7 @@ if (!hasSingleInstanceLock) {
 
 实际代码必须让现有 `app.whenReady()` 链只位于 `else`，不能形成两个启动链。唤醒优先复用 `trayController.open()`，并复用已有单窗口创建 Promise。不得向第二实例转发文件或配置。
 
-- [ ] **步骤 4：运行托盘测试并提交**
+- [x] **步骤 4：运行托盘测试并提交**
 
 运行：`npx vitest run tests/unit/tray.test.ts --reporter=dot`
 
