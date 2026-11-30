@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -10,12 +11,16 @@ import { planAudio, type LongAudioPlan } from '../../src/main/long-audio-plan';
 import { assembleLongAudioVideo } from '../../src/main/video-assembly';
 
 const execFileAsync = promisify(execFile);
-const FFMPEG_PATH =
-  process.env.SMO_FFMPEG_PATH ??
+const DEFAULT_FFMPEG_PATH =
   'G:\\H3Selflift整合包\\ComfyUI_SelfLift_Spark_SM120_CUDA130\\tools\\ffmpeg\\ffmpeg.exe';
+const FFMPEG_PATH =
+  process.env.SMO_FFMPEG_PATH ?? DEFAULT_FFMPEG_PATH;
 const FFPROBE_PATH =
   process.env.SMO_FFPROBE_PATH ??
-  FFMPEG_PATH.replace(/ffmpeg\.exe$/i, 'ffprobe.exe');
+  FFMPEG_PATH.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
+const REAL_FFMPEG_AVAILABLE =
+  existsSync(FFMPEG_PATH) && existsSync(FFPROBE_PATH);
+const describeWithRealFFmpeg = REAL_FFMPEG_AVAILABLE ? describe : describe.skip;
 const FRAME_SIZE = 64;
 const SAMPLE_RATE = 48_000;
 
@@ -198,10 +203,11 @@ async function expectNoFile(filePath: string): Promise<void> {
   await expect(stat(filePath)).rejects.toMatchObject({ code: 'ENOENT' });
 }
 
-describe('assembleLongAudioVideo', () => {
+describeWithRealFFmpeg('assembleLongAudioVideo', () => {
   let root: string;
   let redSegment: string;
   let blueSegment: string;
+  let generatedTailSegment: string;
   let sourceAudio: string;
   let plan: LongAudioPlan;
 
@@ -209,6 +215,7 @@ describe('assembleLongAudioVideo', () => {
     root = await mkdtemp(join(tmpdir(), 'smo-video-assembly-'));
     redSegment = join(root, 'segment-0.mp4');
     blueSegment = join(root, 'segment-1.mp4');
+    generatedTailSegment = join(root, 'generated-tail.mp4');
     sourceAudio = join(root, 'source.wav');
     plan = planAudio({ trimStartMs: 250, durationMs: 12_500 });
 
@@ -233,6 +240,25 @@ describe('assembleLongAudioVideo', () => {
       '-pix_fmt',
       'yuv420p',
       blueSegment,
+    ]);
+    await runFfmpeg([
+      '-f',
+      'lavfi',
+      '-i',
+      `color=c=red:s=${FRAME_SIZE}x${FRAME_SIZE}:r=24:d=1`,
+      '-f',
+      'lavfi',
+      '-i',
+      `color=c=blue:s=${FRAME_SIZE}x${FRAME_SIZE}:r=24:d=2`,
+      '-filter_complex',
+      '[0:v][1:v]concat=n=2:v=1:a=0[video]',
+      '-map',
+      '[video]',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      generatedTailSegment,
     ]);
     const toneFrequencies = [
       220, 330, 440, 550, 660, 770, 880, 990, 1_100, 1_320, 1_540, 1_760,
@@ -302,6 +328,22 @@ describe('assembleLongAudioVideo', () => {
     expect(sourceStats.size).toBeGreaterThan(0);
   }, 30_000);
 
+  test('clones the audio-end frame instead of retaining a generated tail', async () => {
+    const outputPath = join(root, 'correct-final-frame.mp4');
+    const shortPlan = planAudio({ trimStartMs: 0, durationMs: 1_000 });
+
+    await assembleLongAudioVideo({
+      segmentPaths: [generatedTailSegment],
+      sourceAudioPath: sourceAudio,
+      plan: shortPlan,
+      outputPath,
+      ffmpegPath: FFMPEG_PATH,
+    });
+
+    expectRed(await readPixel(outputPath, 1.5));
+    expectRed(await readPixel(outputPath, 2.5));
+  }, 30_000);
+
   test('keeps fractional millisecond timing within one 24fps frame', async () => {
     const outputPath = join(root, 'fractional-duration.mp4');
     const fractionalPlan = planAudio({
@@ -343,7 +385,6 @@ describe('assembleLongAudioVideo', () => {
     const sourceSamples = (plan.sourceDurationMs * SAMPLE_RATE) / 1_000;
     const tailSamples =
       ((plan.finalDurationMs - plan.sourceDurationMs) * SAMPLE_RATE) / 1_000;
-    expect(decoded.length).toBeGreaterThanOrEqual(sourceSamples + tailSamples);
 
     const alignment = findAudioAlignment(
       reference,
@@ -353,6 +394,8 @@ describe('assembleLongAudioVideo', () => {
     );
     expect(alignment.correlation).toBeGreaterThan(0.98);
     expect(Math.abs(alignment.lag)).toBeLessThanOrEqual(1_024);
+    const tailStart = sourceSamples + alignment.lag;
+    expect(decoded.length).toBeGreaterThanOrEqual(tailStart + tailSamples);
 
     const skippedReferenceSamples = Math.max(0, -alignment.lag);
     const skippedDecodedSamples = Math.max(0, alignment.lag);
@@ -381,7 +424,7 @@ describe('assembleLongAudioVideo', () => {
     expect(decodedRms / referenceRms).toBeGreaterThan(0.8);
     expect(decodedRms / referenceRms).toBeLessThan(1.2);
 
-    const tail = decoded.subarray(sourceSamples, sourceSamples + tailSamples);
+    const tail = decoded.subarray(tailStart, tailStart + tailSamples);
     expect(rms(tail) / 32_768).toBeLessThan(0.001);
   }, 30_000);
 
@@ -429,7 +472,12 @@ describe('assembleLongAudioVideo', () => {
 
   test('leaves no completed output when FFmpeg fails', async () => {
     const outputPath = join(root, 'failed.mp4');
-    const execute = vi.fn(async () => {
+    const execute = vi.fn(async (_filePath: string, args: string[]) => {
+      const temporaryPath = args.at(-1);
+      if (temporaryPath === undefined) {
+        throw new Error('FFmpeg output argument is missing');
+      }
+      await writeFile(temporaryPath, 'partial FFmpeg output');
       throw new Error('injected FFmpeg failure');
     });
 

@@ -86,15 +86,16 @@ function validateSegmentOrder(input: AssembleLongAudioVideoInput): void {
 
 function buildFilterComplex(plan: LongAudioPlan): string {
   const filters = plan.segments.map((segment, index) => {
-    const duration = seconds(segment.durationMs + segment.tailMs);
+    const duration = seconds(segment.durationMs);
     return `[${index}:v]fps=24,tpad=stop_mode=clone:stop_duration=${duration},trim=duration=${duration},setpts=PTS-STARTPTS[v${index}]`;
   });
   const concatInputs = plan.segments.map((_, index) => `[v${index}]`).join('');
   const finalDuration = seconds(plan.finalDurationMs);
+  const finalTail = seconds(plan.finalDurationMs - plan.sourceDurationMs);
 
   filters.push(
     `${concatInputs}concat=n=${plan.segmentCount}:v=1:a=0[ordered]`,
-    `[ordered]tpad=stop_mode=clone:stop_duration=${finalDuration},trim=duration=${finalDuration},setpts=PTS-STARTPTS[video]`,
+    `[ordered]tpad=stop_mode=clone:stop_duration=${finalTail},trim=duration=${finalDuration},setpts=PTS-STARTPTS[video]`,
     `[${plan.segmentCount}:a]asetpts=PTS-STARTPTS,apad=whole_dur=${finalDuration}[audio]`,
   );
   return filters.join(';');
