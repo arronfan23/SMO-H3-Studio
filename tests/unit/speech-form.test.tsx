@@ -55,7 +55,7 @@ function deferred<T>(): Deferred<T> {
 
 const smo = {
   speech: { getCapabilities: vi.fn() },
-  components: { getState: vi.fn(), install: vi.fn(), cancel: vi.fn() },
+  components: { getState: vi.fn(), restore: vi.fn(), install: vi.fn(), cancel: vi.fn() },
   jobs: { start: vi.fn(), getState: vi.fn(), cancel: vi.fn() },
   files: {
     selectAudio: vi.fn(),
@@ -110,6 +110,9 @@ beforeEach(() => {
     capabilitiesFor(mode),
   );
   smo.components.getState.mockImplementation(async (id: MediaComponentId) =>
+    componentState({}, id),
+  );
+  smo.components.restore.mockImplementation(async (id: MediaComponentId) =>
     componentState({}, id),
   );
   smo.components.install.mockImplementation(async (id: MediaComponentId) =>
@@ -721,22 +724,22 @@ describe('语音工作区', () => {
     expect(await screen.findByRole('button', { name: '安装语音组件' })).toBeEnabled();
   });
 
-  test('语音组件安装失败后可重试并恢复生成', async () => {
+  test('语音组件失败后显式重试检查并可重新安装', async () => {
     smo.components.getState.mockImplementation(async (id: MediaComponentId) =>
       componentState(
         id === 'speech' ? { status: 'failed', error: '磁盘空间不足' } : {},
         id,
       ),
     );
+    smo.components.restore.mockImplementation(async (id: MediaComponentId) =>
+      componentState({ status: 'failed', error: '磁盘空间不足' }, id),
+    );
     await renderSpeech();
 
     expect(await screen.findByRole('alert')).toHaveTextContent('磁盘空间不足');
     fireEvent.click(screen.getByRole('button', { name: '重试检查' }));
-    await waitFor(() =>
-      expect(smo.components.getState.mock.calls.filter(([id]) => id === 'speech').length)
-        .toBeGreaterThanOrEqual(2),
-    );
-    fireEvent.click(screen.getByRole('button', { name: '重试安装' }));
+    await waitFor(() => expect(smo.components.restore).toHaveBeenCalledWith('speech'));
+    fireEvent.click(screen.getByRole('button', { name: '重新安装' }));
 
     await waitFor(() => expect(smo.components.install).toHaveBeenCalledWith('speech'));
     expect(await screen.findByText('语音组件已就绪')).toBeInTheDocument();

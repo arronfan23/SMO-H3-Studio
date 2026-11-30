@@ -56,7 +56,7 @@ function createSmoMock() {
     avatars: { list: vi.fn(), create: vi.fn(), update: vi.fn(), delete: vi.fn() },
     jobs: { start: vi.fn(), retry: vi.fn(), cancel: vi.fn(), getState: vi.fn() },
     speech: { getCapabilities: vi.fn() },
-    components: { getState: vi.fn(), install: vi.fn(), cancel: vi.fn() },
+    components: { getState: vi.fn(), restore: vi.fn(), install: vi.fn(), cancel: vi.fn() },
     recordings: { save: vi.fn(), discard: vi.fn() },
     files: {
       selectImage: vi.fn(),
@@ -177,6 +177,15 @@ beforeEach(() => {
     languages: ['Auto', 'Chinese', 'English'],
   }));
   smo.components.getState.mockImplementation(async (id: 'speech' | 'image') => ({
+    id,
+    status: 'ready',
+    downloadedBytes: 1024,
+    totalBytes: 1024,
+    currentFile: null,
+    error: null,
+    active: false,
+  }));
+  smo.components.restore.mockImplementation(async (id: 'speech' | 'image') => ({
     id,
     status: 'ready',
     downloadedBytes: 1024,

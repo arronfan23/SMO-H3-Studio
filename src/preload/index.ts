@@ -24,6 +24,7 @@ const api: SmoApi = {
   },
   components: {
     getState: (id) => ipcRenderer.invoke('components:getState', { id }),
+    restore: (id) => ipcRenderer.invoke('components:restore', { id }),
     install: (id) => ipcRenderer.invoke('components:install', { id }),
     cancel: async (id) => {
       await ipcRenderer.invoke('components:cancel', { id });

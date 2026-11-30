@@ -263,6 +263,7 @@ interface InstallFlight {
 }
 
 interface RestoreFlight {
+  id: MediaComponentId;
   controller: AbortController;
   generation: number;
   promise?: Promise<MediaComponentState>;
@@ -292,8 +293,6 @@ export class MediaComponentService {
   private readonly states: Record<MediaComponentId, MediaComponentState>;
   private readonly flights = new Map<MediaComponentId, InstallFlight>();
   private readonly restoreFlights = new Map<MediaComponentId, RestoreFlight>();
-  private readonly restoreFailures = new Set<MediaComponentId>();
-  private readonly observedRestoreFailures = new Set<MediaComponentId>();
   private readonly generations: Record<MediaComponentId, number> = {
     speech: 0,
     image: 0,
@@ -331,22 +330,7 @@ export class MediaComponentService {
         });
       }
     }
-    const snapshot = this.snapshot(id);
-    if (
-      snapshot.status === 'failed' &&
-      this.restoreFailures.has(id) &&
-      !this.restoreFlights.has(id) &&
-      !this.flights.has(id)
-    ) {
-      if (this.observedRestoreFailures.has(id)) {
-        void this.restore(id).catch(() => undefined);
-        return this.snapshot(id);
-      }
-      // Let the UI render the real failure and stop polling. A later explicit
-      // read starts one retry, whose checking state resumes polling.
-      this.observedRestoreFailures.add(id);
-    }
-    return snapshot;
+    return this.snapshot(id);
   }
 
   restore(id: MediaComponentId): Promise<MediaComponentState> {
@@ -357,12 +341,11 @@ export class MediaComponentService {
     if (existing) return existing.promise!;
 
     const flight: RestoreFlight = {
+      id,
       controller: new AbortController(),
       generation: ++this.generations[id],
     };
     this.restoreFlights.set(id, flight);
-    this.restoreFailures.delete(id);
-    this.observedRestoreFailures.delete(id);
     if (id === 'image') this.readyModelDirectory = undefined;
     this.setState(id, {
       status: 'checking',
@@ -381,16 +364,8 @@ export class MediaComponentService {
         return this.runRestore(component, flight);
       })
       .catch((error: unknown) => {
-        if (
-          this.restoreFlights.get(id) !== flight ||
-          this.generations[id] !== flight.generation ||
-          flight.controller.signal.aborted
-        ) {
-          throw error;
-        }
+        this.assertRestoreCurrent(flight);
         if (id === 'image') this.readyModelDirectory = undefined;
-        this.restoreFailures.add(id);
-        this.observedRestoreFailures.delete(id);
         this.setState(id, {
           status: 'failed',
           currentFile: null,
@@ -468,8 +443,6 @@ export class MediaComponentService {
 
   private invalidateRestore(id: MediaComponentId, reason: string): void {
     this.generations[id] += 1;
-    this.restoreFailures.delete(id);
-    this.observedRestoreFailures.delete(id);
     const flight = this.restoreFlights.get(id);
     this.restoreFlights.delete(id);
     flight?.controller.abort(new Error(reason));
@@ -481,6 +454,17 @@ export class MediaComponentService {
 
   private snapshot(id: MediaComponentId): MediaComponentState {
     return { ...this.states[id] };
+  }
+
+  private assertRestoreCurrent(flight: RestoreFlight): void {
+    const { id } = flight;
+    flight.controller.signal.throwIfAborted();
+    if (
+      this.restoreFlights.get(id) !== flight ||
+      this.generations[id] !== flight.generation
+    ) {
+      throw new Error(`Media component ${id} restoration is no longer current`);
+    }
   }
 
   private currentModelDirectory(): string | undefined {
@@ -555,6 +539,7 @@ export class MediaComponentService {
     const { signal } = flight.controller;
     const modelDirectory = this.requireInstallModelDirectory(component);
     const missing = (): MediaComponentState => {
+      this.assertRestoreCurrent(flight);
       this.setState(id, {
         status: 'missing',
         downloadedBytes: 0,
@@ -566,7 +551,7 @@ export class MediaComponentService {
     };
 
     for (const file of files) {
-      signal.throwIfAborted();
+      this.assertRestoreCurrent(flight);
       const destination = this.destination(component, file, modelDirectory);
       let details;
       try {
@@ -576,12 +561,13 @@ export class MediaComponentService {
         if (code === 'ENOENT' || code === 'ENOTDIR') return missing();
         throw error;
       }
-      signal.throwIfAborted();
+      this.assertRestoreCurrent(flight);
       if (!details.isFile() || details.size !== file.size) return missing();
     }
 
-    signal.throwIfAborted();
+    this.assertRestoreCurrent(flight);
     await this.inspectRuntime(component, signal);
+    this.assertRestoreCurrent(flight);
     if (component.id === 'image') {
       this.readyModelDirectory = modelDirectory
         ? this.modelDirectoryKey(modelDirectory)

@@ -43,7 +43,7 @@ function deferred<T>() {
 
 const smo = {
   speech: { getCapabilities: vi.fn() },
-  components: { getState: vi.fn(), install: vi.fn(), cancel: vi.fn() },
+  components: { getState: vi.fn(), restore: vi.fn(), install: vi.fn(), cancel: vi.fn() },
   jobs: { start: vi.fn(), getState: vi.fn(), cancel: vi.fn() },
   files: {
     selectAudio: vi.fn(),
@@ -106,6 +106,9 @@ beforeEach(() => {
     languages: ['Auto', 'Chinese'],
   }));
   smo.components.getState.mockImplementation(async (id: MediaComponentId) =>
+    componentState(id),
+  );
+  smo.components.restore.mockImplementation(async (id: MediaComponentId) =>
     componentState(id),
   );
   smo.components.install.mockImplementation(async (id: MediaComponentId) =>
@@ -933,6 +936,21 @@ describe('图像工作区', () => {
       expect(smo.components.getState.mock.calls.filter(([id]) => id === 'image').length)
         .toBeGreaterThanOrEqual(2),
     );
+  });
+
+  test('图像组件失败后通过 restore 显式重试检查', async () => {
+    smo.components.getState.mockImplementation(async (id: MediaComponentId) =>
+      componentState(id, id === 'image'
+        ? { status: 'failed', error: 'Qwen 节点缺失', downloadedBytes: 0 }
+        : {}),
+    );
+    const { panel } = await renderImage();
+
+    expect(await panel.findByRole('alert')).toHaveTextContent('Qwen 节点缺失');
+    fireEvent.click(panel.getByRole('button', { name: '重试检查' }));
+
+    await waitFor(() => expect(smo.components.restore).toHaveBeenCalledWith('image'));
+    expect(await panel.findByText('图像组件已就绪')).toBeInTheDocument();
   });
 
   test('图像组件安装显示进度并在 ready 后恢复生成', async () => {

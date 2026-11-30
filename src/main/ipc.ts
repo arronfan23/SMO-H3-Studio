@@ -62,7 +62,7 @@ export interface IpcServices {
   speech: {
     getCapabilities: (speechMode: SpeechMode) => Promise<SpeechCapabilities>;
   };
-  components: Pick<MediaComponentService, 'getState' | 'install' | 'cancel'>;
+  components: Pick<MediaComponentService, 'getState' | 'restore' | 'install' | 'cancel'>;
   llm: Pick<LlmService, 'listModels' | 'testModel'>;
   skills: Pick<SkillsService, 'polish'>;
   llmConfig: LlmConfigStore;
@@ -156,6 +156,8 @@ async function dispatch(
       return services.speech.getCapabilities(request.payload.speechMode);
     case 'components:getState':
       return services.components.getState(request.payload.id);
+    case 'components:restore':
+      return services.components.restore(request.payload.id);
     case 'components:install':
       if (services.jobCoordinator.activeCount > 0) {
         throw new Error(

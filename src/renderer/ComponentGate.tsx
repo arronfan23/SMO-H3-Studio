@@ -182,7 +182,7 @@ export function ComponentGate({
           {operation === 'install'
             ? '正在安装…'
             : state.status === 'failed'
-              ? '重试安装'
+              ? '重新安装'
               : `安装${name}`}
         </button>
       </div>

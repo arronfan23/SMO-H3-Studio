@@ -8,6 +8,7 @@ import {
   mkdtemp,
   readFile,
   rm,
+  stat,
   writeFile,
 } from 'node:fs/promises';
 import {
@@ -35,6 +36,11 @@ import type {
   MediaComponentState,
 } from '../../src/shared/media-components';
 import type { ImageRuntimeInspection } from '../../src/main/environment-setup';
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, stat: vi.fn(actual.stat) };
+});
 
 type Fetch = typeof globalThis.fetch;
 type DownloadFile = typeof realDownloadFile;
@@ -81,6 +87,16 @@ const secondData = Buffer.from('second verified speech component payload, resume
 
 function sha256(data: string | Uint8Array): string {
   return createHash('sha256').update(data).digest('hex');
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -557,18 +573,15 @@ describe('MediaComponentService', () => {
     expect(inspectImageRuntime).toHaveBeenCalledTimes(1);
   });
 
-  test('allows an explicit getState retry after restoration fails without looping', async () => {
+  test('keeps failed snapshots stable across getState calls and retries only through restore', async () => {
     const modelDirectory = join(directory, 'current-environment', 'models', 'diffusion_models');
     const manifest = makeManifest();
     addImageComponent(manifest);
     await writeImageFile(modelDirectory);
-    const inspectImageRuntime = vi
-      .fn<() => Promise<ImageRuntimeInspection>>()
-      .mockResolvedValueOnce({
-        missingNodes: ['QwenImage2_1Loader'],
-        error: 'Qwen Image 2.1 节点未安装',
-      })
-      .mockResolvedValue({ missingNodes: [], error: null });
+    const inspectImageRuntime = vi.fn(async () => ({
+      missingNodes: ['QwenImage2_1Loader'],
+      error: 'Qwen Image 2.1 节点未安装',
+    }));
     const { service } = makeService(manifest, undefined, {
       modelDirectory,
       inspectImageRuntime,
@@ -576,15 +589,93 @@ describe('MediaComponentService', () => {
 
     await expect(service.restore('image')).resolves.toMatchObject({ status: 'failed' });
     const retry = vi.spyOn(service, 'restore');
-    expect(service.getState('image')).toMatchObject({
-      status: 'failed',
-      error: 'Qwen Image 2.1 节点未安装',
-    });
+    const snapshots = [
+      service.getState('image'),
+      service.getState('image'),
+      service.getState('image'),
+    ];
+    expect(snapshots).toEqual([
+      expect.objectContaining({ status: 'failed', error: 'Qwen Image 2.1 节点未安装' }),
+      expect.objectContaining({ status: 'failed', error: 'Qwen Image 2.1 节点未安装' }),
+      expect.objectContaining({ status: 'failed', error: 'Qwen Image 2.1 节点未安装' }),
+    ]);
     expect(retry).not.toHaveBeenCalled();
-    expect(service.getState('image').status).toBe('checking');
+    expect(inspectImageRuntime).toHaveBeenCalledTimes(1);
+
+    await expect(service.restore('image')).resolves.toMatchObject({ status: 'failed' });
     expect(retry).toHaveBeenCalledTimes(1);
-    await expect(service.restore('image')).resolves.toMatchObject({ status: 'ready' });
     expect(inspectImageRuntime).toHaveBeenCalledTimes(2);
+    expect(service.getState('image').status).toBe('failed');
+    expect(retry).toHaveBeenCalledTimes(1);
+  });
+
+  test('does not let an early missing stat result overwrite a newer install', async () => {
+    const manifest = makeManifest();
+    const statStarted = deferred<void>();
+    const releaseStat = deferred<void>();
+    const downloadStarted = deferred<void>();
+    const releaseDownload = deferred<void>();
+    const statMock = vi.mocked(stat);
+    statMock.mockClear();
+    const realStat = statMock.getMockImplementation()!;
+    statMock.mockImplementationOnce(async (path) => {
+      statStarted.resolve();
+      await releaseStat.promise;
+      return realStat(path);
+    });
+    const download = vi.fn<DownloadFile>(async (options) => {
+      downloadStarted.resolve();
+      await releaseDownload.promise;
+      return realDownloadFile({ ...options, fetch: transport });
+    });
+    const { service } = makeService(manifest, download);
+
+    const restoring = service.restore('speech');
+    const staleRestore = expect(restoring).rejects.toThrow(/abort|cancel/i);
+    await statStarted.promise;
+    const installing = service.install('speech');
+    await downloadStarted.promise;
+    releaseStat.resolve();
+    try {
+      await staleRestore;
+      expect(service.getState('speech')).toMatchObject({
+        status: 'installing',
+        active: true,
+      });
+    } finally {
+      releaseDownload.resolve();
+      await installing;
+    }
+    expect(service.getState('speech')).toMatchObject({ status: 'ready', active: false });
+  });
+
+  test('rechecks restoration currency after runtime inspection before writing ready', async () => {
+    const modelDirectory = join(directory, 'current-environment', 'models', 'diffusion_models');
+    const manifest = makeManifest();
+    addImageComponent(manifest);
+    await writeImageFile(modelDirectory);
+    const inspection = deferred<ImageRuntimeInspection>();
+    const inspectImageRuntime = vi.fn(() => inspection.promise);
+    const { service } = makeService(manifest, undefined, {
+      modelDirectory,
+      inspectImageRuntime,
+    });
+
+    const restoring = service.restore('image');
+    const staleRestore = expect(restoring).rejects.toThrow(/abort|cancel/i);
+    await vi.waitFor(() => expect(inspectImageRuntime).toHaveBeenCalledTimes(1));
+    const cancelledAfterInspection = inspection.promise.then(() => {
+      service.cancel('image');
+    });
+    inspection.resolve({ missingNodes: [], error: null });
+    await cancelledAfterInspection;
+
+    await staleRestore;
+    expect(service.getState('image')).toMatchObject({
+      status: 'missing',
+      error: null,
+      active: false,
+    });
   });
 
   test('does not let an older restoration overwrite a newer install', async () => {

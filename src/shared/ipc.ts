@@ -69,6 +69,7 @@ export const IPC_CHANNELS = [
   'jobs:getState',
   'speech:getCapabilities',
   'components:getState',
+  'components:restore',
   'components:install',
   'components:cancel',
   'files:selectImage',
@@ -434,6 +435,7 @@ export function createIpcSchema() {
       z.object({ speechMode: z.enum(['custom', 'clone']) }).strict(),
     ),
     requestSchema('components:getState', componentRequestSchema),
+    requestSchema('components:restore', componentRequestSchema),
     requestSchema('components:install', componentRequestSchema),
     requestSchema('components:cancel', componentRequestSchema),
     requestSchema('files:selectImage', emptyPayload),
@@ -579,6 +581,7 @@ export interface SmoApi {
   };
   readonly components: {
     getState(id: MediaComponentId): Promise<MediaComponentState>;
+    restore(id: MediaComponentId): Promise<MediaComponentState>;
     install(id: MediaComponentId): Promise<MediaComponentState>;
     cancel(id: MediaComponentId): Promise<void>;
   };

@@ -238,6 +238,7 @@ async function createHarness(overrides: Partial<IpcServices> = {}) {
     },
     components: {
       getState: () => ({ ...speechComponentState }),
+      restore: async () => ({ ...speechComponentState }),
       install: async () => ({ ...speechComponentState }),
       cancel: () => undefined,
     },
@@ -774,6 +775,7 @@ describe('IPC input schema', () => {
     { channel: 'speech:getCapabilities', payload: { speechMode: 'custom', extra: true } },
     { channel: 'components:getState', payload: {} },
     { channel: 'components:getState', payload: { id: 'other' } },
+    { channel: 'components:restore', payload: { id: 'speech', extra: true } },
     { channel: 'components:install', payload: { id: 'speech', extra: true } },
     { channel: 'components:cancel', payload: { id: 'image', force: true } },
   ])('speech component IPC rejects a non-strict payload: %j', (request) => {
@@ -783,6 +785,7 @@ describe('IPC input schema', () => {
   test.each([
     { channel: 'speech:getCapabilities', payload: { speechMode: 'custom' } },
     { channel: 'components:getState', payload: { id: 'speech' } },
+    { channel: 'components:restore', payload: { id: 'image' } },
     { channel: 'components:install', payload: { id: 'image' } },
     { channel: 'components:cancel', payload: { id: 'speech' } },
   ])('speech component IPC accepts a controlled payload: %j', (request) => {
@@ -1293,17 +1296,18 @@ describe('main-process IPC handlers', () => {
     expect(startGeneration).toHaveBeenCalledWith(imageGenerationRequest);
   });
 
-  test('dispatches speech capabilities and component state, install, and cancel', async () => {
+  test('dispatches speech capabilities and component state, restore, install, and cancel', async () => {
     const getCapabilities = vi.fn(async () => ({
       speakers: ['Vivian'],
       languages: ['Chinese'],
     }));
     const getState = vi.fn(() => ({ ...speechComponentState }));
+    const restore = vi.fn(async () => ({ ...speechComponentState }));
     const install = vi.fn(async () => ({ ...speechComponentState }));
     const cancel = vi.fn(() => undefined);
     const harness = await createHarness({
       speech: { getCapabilities },
-      components: { getState, install, cancel },
+      components: { getState, restore, install, cancel },
     });
 
     await expect(
@@ -1314,6 +1318,10 @@ describe('main-process IPC handlers', () => {
       harness.invoke('components:getState', { id: 'speech' }),
     ).resolves.toEqual(speechComponentState);
     expect(getState).toHaveBeenCalledWith('speech');
+    await expect(
+      harness.invoke('components:restore', { id: 'image' }),
+    ).resolves.toEqual(speechComponentState);
+    expect(restore).toHaveBeenCalledWith('image');
     await expect(
       harness.invoke('components:install', { id: 'image' }),
     ).resolves.toEqual(speechComponentState);
@@ -1437,6 +1445,7 @@ describe('main-process IPC handlers', () => {
     const harness = await createHarness({
       components: {
         getState: () => ({ ...speechComponentState }),
+        restore: async () => ({ ...speechComponentState }),
         install,
         cancel: () => undefined,
       },
@@ -2425,6 +2434,7 @@ describe('preload API', () => {
       'cancel',
       'getState',
       'install',
+      'restore',
     ]);
     expect(Object.keys(api.environment).sort()).toEqual([
       'cancel',
@@ -2515,6 +2525,11 @@ describe('preload API', () => {
       channel: 'components:getState',
       payload: { id: 'speech' },
       call: (smo: SmoApi) => smo.components.getState('speech'),
+    },
+    {
+      channel: 'components:restore',
+      payload: { id: 'speech' },
+      call: (smo: SmoApi) => smo.components.restore('speech'),
     },
     {
       channel: 'components:install',

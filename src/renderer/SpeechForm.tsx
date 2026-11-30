@@ -182,6 +182,43 @@ export function SpeechForm({
     })();
   }, [active, pageActive, component?.status, capabilitiesRevision]);
 
+  const restoreComponent = async (id: MediaComponentId): Promise<void> => {
+    if (activeComponentOperationRef.current !== null) {
+      return;
+    }
+    const requestId = ++componentRequestRef.current;
+    componentPollRef.current += 1;
+    setComponentLoading(true);
+    setComponentError(null);
+    setComponent((previous) =>
+      previous?.id === id
+        ? {
+            ...previous,
+            status: 'checking',
+            downloadedBytes: 0,
+            currentFile: null,
+            error: null,
+            active: false,
+          }
+        : previous,
+    );
+    try {
+      const next = await window.smo.components.restore(id);
+      if (mountedRef.current && requestId === componentRequestRef.current) {
+        componentPollRef.current += 1;
+        setComponent(next);
+      }
+    } catch (restoreError) {
+      if (mountedRef.current && requestId === componentRequestRef.current) {
+        setComponentError(errorMessage(restoreError));
+      }
+    } finally {
+      if (mountedRef.current && requestId === componentRequestRef.current) {
+        setComponentLoading(false);
+      }
+    }
+  };
+
   const installComponent = async (id: MediaComponentId): Promise<void> => {
     if (busy || activeComponentOperationRef.current !== null) {
       return;
@@ -475,7 +512,7 @@ export function SpeechForm({
         generationBusy={busy}
         install={installComponent}
         cancel={cancelComponent}
-        retry={refreshComponent}
+        retry={restoreComponent}
       />
       <StudioWorkspace
         editor={
