@@ -2,7 +2,7 @@
 
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
@@ -49,6 +49,23 @@ beforeEach(() => {
   // test opts back into the real implementation explicitly.
   mockExecFile(async (_file, _args, options) => {
     await Promise.all(parseDeletePaths(options).map((filePath) => rm(filePath, { force: true })));
+    const treeRoot = options.env?.SMO_WORK_DELETE_ROOT;
+    if (treeRoot === undefined) {
+      return;
+    }
+    const treeFiles = JSON.parse(
+      options.env?.SMO_WORK_DELETE_TREE_FILES ?? '[]',
+    ) as string[];
+    const treeDirectories = JSON.parse(
+      options.env?.SMO_WORK_DELETE_TREE_DIRECTORIES ?? '[]',
+    ) as string[];
+    await Promise.all(treeFiles.map((filePath) => rm(join(treeRoot, filePath), { force: true })));
+    for (const directoryPath of treeDirectories) {
+      await rmdir(join(treeRoot, directoryPath));
+    }
+    if (options.env?.SMO_WORK_DELETE_ROOT_DIRECTORY === '1') {
+      await rmdir(treeRoot);
+    }
   });
 });
 
@@ -93,6 +110,24 @@ function createLongAudioMetadata(
     phase: 'done',
     assembly: { status: 'done', outputPath, error: null },
   };
+}
+
+async function createManagedLongAudioAssets(outputDirectory: string, workId: string) {
+  const workDirectory = join(outputDirectory, 'SMO-H3', workId);
+  const segmentDirectory = join(workDirectory, 'segments');
+  const finalPath = join(workDirectory, 'final.mp4');
+  const temporaryPath = join(
+    workDirectory,
+    '.final.mp4.1234.assembly-id.tmp.mp4',
+  );
+  const segmentPath = join(segmentDirectory, '000.mp4');
+  await mkdir(segmentDirectory, { recursive: true });
+  await Promise.all(
+    [finalPath, temporaryPath, segmentPath].map(async (filePath) =>
+      writeFile(filePath, 'media'),
+    ),
+  );
+  return { workDirectory, segmentDirectory, finalPath, temporaryPath, segmentPath };
 }
 
 const harnesses: Harness[] = [];
@@ -275,6 +310,71 @@ describe('WorkService.deleteWork', () => {
     expect(existsSync(avatarPhoto)).toBe(true);
     expect(store.getWork(workId)).toBeNull();
     expect(store.getWork(retryId)).not.toBeNull();
+  });
+
+  test.each([
+    { scenario: 'failed', error: 'FFmpeg video assembly failed' },
+    { scenario: 'cancelled', error: 'Generation cancelled' },
+  ])('deletes managed final and temporary files for a $scenario null-output work', async ({
+    scenario,
+    error,
+  }) => {
+    const { outputDirectory, store, service } = await createHarness();
+    const workId = `${scenario}-long-audio`;
+    const assets = await createManagedLongAudioAssets(outputDirectory, workId);
+    store.addWork({
+      id: workId,
+      avatarId: null,
+      mode: 'audio',
+      outputPath: null,
+      status: 'failed',
+      error,
+    });
+
+    await service.deleteWork(workId);
+
+    expect(existsSync(assets.finalPath)).toBe(false);
+    expect(existsSync(assets.temporaryPath)).toBe(false);
+    expect(existsSync(assets.segmentPath)).toBe(false);
+    expect(existsSync(assets.segmentDirectory)).toBe(false);
+    expect(existsSync(assets.workDirectory)).toBe(false);
+    expect(store.getWork(workId)).toBeNull();
+  });
+
+  test('keeps copied retry assets independent when deleting a failed original work', async () => {
+    const { directory, outputDirectory, store, service } = await createHarness();
+    const original = await createManagedLongAudioAssets(outputDirectory, 'original-work');
+    const retry = await createManagedLongAudioAssets(outputDirectory, 'retry-work');
+    const sourceAudio = join(directory, 'source.wav');
+    const avatarPhoto = join(directory, 'photo.png');
+    await writeFile(sourceAudio, 'source');
+    await writeFile(avatarPhoto, 'photo');
+    store.addWork({
+      id: 'original-work',
+      avatarId: null,
+      mode: 'audio',
+      outputPath: null,
+      status: 'failed',
+    });
+    store.addWork({
+      id: 'retry-work',
+      avatarId: null,
+      mode: 'audio',
+      outputPath: retry.finalPath,
+      status: 'running',
+      metadata: { retryOf: 'original-work' },
+    });
+
+    await service.deleteWork('original-work');
+
+    expect(existsSync(original.workDirectory)).toBe(false);
+    expect(existsSync(retry.finalPath)).toBe(true);
+    expect(existsSync(retry.temporaryPath)).toBe(true);
+    expect(existsSync(retry.segmentPath)).toBe(true);
+    expect(existsSync(sourceAudio)).toBe(true);
+    expect(existsSync(avatarPhoto)).toBe(true);
+    expect(store.getWork('original-work')).toBeNull();
+    expect(store.getWork('retry-work')).not.toBeNull();
   });
 
   test('ignores escaping long-audio metadata paths when deleting managed output', async () => {
@@ -983,6 +1083,9 @@ describe('WorkService.deleteWork', () => {
       expect(script).not.toContain(options.env?.SMO_WORK_DELETE_ROOT ?? '');
       expect(parseDeletePaths(options).sort()).toEqual([videoPath, assetPath].sort());
       expect(typeof options.env?.SMO_WORK_DELETE_ROOT).toBe('string');
+      expect(options.env?.SMO_WORK_DELETE_TREE_FILES).toBe('[]');
+      expect(options.env?.SMO_WORK_DELETE_TREE_DIRECTORIES).toBe('[]');
+      expect(options.env?.SMO_WORK_DELETE_ROOT_DIRECTORY).toBe('0');
       expect(store.getWork(done.id)).toBeNull();
     },
   );
@@ -1032,6 +1135,71 @@ describe('WorkService.deleteWork', () => {
       await expect(service.deleteWork(done.id)).rejects.toThrow(/escapes|outside|root/i);
       expect(existsSync(outsideVideo)).toBe(true);
       expect(store.getWork(done.id)).not.toBeNull();
+    },
+  );
+
+  test.skipIf(process.platform !== 'win32')(
+    'refuses long-audio tree deletion after the managed parent is swapped for an outside junction',
+    async () => {
+      const actual = await vi.importActual<typeof import('node:child_process')>(
+        'node:child_process',
+      );
+      const realExecFile = actual.execFile as unknown as (
+        file: string,
+        args: string[],
+        options: ExecFileOptions,
+        callback: ExecFileCallback,
+      ) => unknown;
+      const { directory, outputDirectory, store, service } = await createHarness();
+      const workId = 'tree-swap-work';
+      const h3Directory = join(outputDirectory, 'SMO-H3');
+      const assets = await createManagedLongAudioAssets(outputDirectory, workId);
+      const outsideDirectory = join(directory, 'outside-tree-swap');
+      const outsideWorkDirectory = join(outsideDirectory, workId);
+      const outsideSegmentDirectory = join(outsideWorkDirectory, 'segments');
+      const outsideFinal = join(outsideWorkDirectory, 'final.mp4');
+      const outsideSegment = join(outsideSegmentDirectory, '000.mp4');
+      await mkdir(outsideSegmentDirectory, { recursive: true });
+      await writeFile(outsideFinal, 'must survive');
+      await writeFile(outsideSegment, 'must survive');
+      store.addWork({
+        id: workId,
+        avatarId: null,
+        mode: 'audio',
+        outputPath: assets.finalPath,
+        status: 'done',
+        metadata: {
+          longAudio: createLongAudioMetadata([assets.segmentPath], assets.finalPath),
+        },
+      });
+      let invocation = 0;
+      execFileMock.mockImplementation(
+        ((file: string, args: string[], options: ExecFileOptions, callback: ExecFileCallback) => {
+          invocation += 1;
+          if (invocation > 1) {
+            realExecFile(file, args, options, callback);
+            return undefined;
+          }
+          void (async () => {
+            await Promise.all(
+              parseDeletePaths(options).map((filePath) => rm(filePath, { force: true })),
+            );
+            await rename(h3Directory, `${h3Directory}-original`);
+            await symlink(outsideDirectory, h3Directory, 'junction');
+            callback(null, '', '');
+          })().catch((error: unknown) => callback(error as Error, '', ''));
+          return undefined;
+        }) as unknown as typeof execFile,
+      );
+
+      await expect(service.deleteWork(workId)).rejects.toThrow(
+        /escapes|outside|root|junction|managed/i,
+      );
+
+      expect(existsSync(outsideFinal)).toBe(true);
+      expect(existsSync(outsideSegment)).toBe(true);
+      expect(store.getWork(workId)).not.toBeNull();
+      expect(invocation).toBeGreaterThan(1);
     },
   );
 
@@ -1086,6 +1254,33 @@ describe('WorkService.deleteWork', () => {
       expect(existsSync(videoPath)).toBe(false);
       expect(existsSync(assetPath)).toBe(false);
       expect(store.getWork(done.id)).toBeNull();
+    },
+  );
+
+  test.skipIf(process.platform !== 'win32')(
+    'deletes a managed long-audio tree and nested empty directories through handles',
+    async () => {
+      const actual = await vi.importActual<typeof import('node:child_process')>(
+        'node:child_process',
+      );
+      execFileMock.mockImplementation(actual.execFile);
+      const { outputDirectory, store, service } = await createHarness();
+      const workId = 'handle-tree-sample';
+      const assets = await createManagedLongAudioAssets(outputDirectory, workId);
+      const emptyDirectory = join(assets.segmentDirectory, 'empty-child');
+      await mkdir(emptyDirectory);
+      store.addWork({
+        id: workId,
+        avatarId: null,
+        mode: 'audio',
+        outputPath: null,
+        status: 'failed',
+      });
+
+      await service.deleteWork(workId);
+
+      expect(existsSync(assets.workDirectory)).toBe(false);
+      expect(store.getWork(workId)).toBeNull();
     },
   );
 

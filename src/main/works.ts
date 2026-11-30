@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { lstat, readdir, realpath, rm } from 'node:fs/promises';
-import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { WorkMode } from '../shared/types';
 import type { Store } from './store';
@@ -105,8 +105,8 @@ function assertValidWorkId(workId: string): string {
   return workId;
 }
 
-// Deletes files through an open handle so the bytes removed are exactly the
-// file that passed validation, closing the check-to-delete TOCTOU window.
+// Deletes files and empty directories through open handles so the entries
+// removed are exactly those that passed validation, closing the TOCTOU window.
 // Paths travel through the environment and never appear on the command line.
 // The handle is opened with the DELETE access right, delete sharing, and
 // FILE_FLAG_OPEN_REPARSE_POINT so a swapped-in final-component link is opened
@@ -133,6 +133,7 @@ public static class SmoWorkHandleDelete
     private const uint ShareReadWriteDelete = 0x00000007;
     private const uint OpenExisting = 3;
     private const uint OpenReparsePointFlag = 0x00200000;
+    private const uint BackupSemanticsFlag = 0x02000000;
     private const int FileDispositionInfoClass = 4;
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -192,15 +193,20 @@ public static class SmoWorkHandleDelete
         }
     }
 
-    public static void Delete(string path, string root)
+    public static void Delete(string path, string root, bool directory, bool allowRoot)
     {
+        uint flags = OpenReparsePointFlag;
+        if (directory)
+        {
+            flags |= BackupSemanticsFlag;
+        }
         using (SafeFileHandle handle = CreateFile(
             path,
             DeleteAccess | FileReadAttributesAccess | SynchronizeAccess,
             ShareReadWriteDelete,
             IntPtr.Zero,
             OpenExisting,
-            OpenReparsePointFlag,
+            flags,
             IntPtr.Zero))
         {
             if (handle.IsInvalid)
@@ -208,7 +214,9 @@ public static class SmoWorkHandleDelete
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             }
             string finalPath = NormalizePath(FinalPath(handle));
-            if (!finalPath.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase))
+            bool isRoot = finalPath.Equals(root, StringComparison.OrdinalIgnoreCase);
+            if ((isRoot && !allowRoot) ||
+                (!isRoot && !finalPath.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase)))
             {
                 throw new InvalidOperationException(
                     "Resolved handle path escapes the output directory: " + finalPath);
@@ -234,7 +242,26 @@ public static class SmoWorkHandleDelete
 $root = [SmoWorkHandleDelete]::NormalizePath($env:SMO_WORK_DELETE_ROOT)
 $paths = $env:SMO_WORK_DELETE_PATHS | ConvertFrom-Json
 foreach ($path in $paths) {
-    [SmoWorkHandleDelete]::Delete([string]$path, $root)
+    [SmoWorkHandleDelete]::Delete([string]$path, $root, $false, $false)
+}
+$treeFiles = @()
+if ($env:SMO_WORK_DELETE_TREE_FILES) {
+    $treeFiles = $env:SMO_WORK_DELETE_TREE_FILES | ConvertFrom-Json
+}
+foreach ($relativePath in $treeFiles) {
+    $path = [System.IO.Path]::Combine($root, [string]$relativePath)
+    [SmoWorkHandleDelete]::Delete($path, $root, $false, $false)
+}
+$treeDirectories = @()
+if ($env:SMO_WORK_DELETE_TREE_DIRECTORIES) {
+    $treeDirectories = $env:SMO_WORK_DELETE_TREE_DIRECTORIES | ConvertFrom-Json
+}
+foreach ($relativePath in $treeDirectories) {
+    $path = [System.IO.Path]::Combine($root, [string]$relativePath)
+    [SmoWorkHandleDelete]::Delete($path, $root, $true, $false)
+}
+if ($env:SMO_WORK_DELETE_ROOT_DIRECTORY -eq '1') {
+    [SmoWorkHandleDelete]::Delete($root, $root, $true, $true)
 }
 `;
 
@@ -252,6 +279,71 @@ async function deleteFilesByHandle(paths: string[], root: string): Promise<void>
         ...process.env,
         SMO_WORK_DELETE_ROOT: root,
         SMO_WORK_DELETE_PATHS: JSON.stringify(paths),
+        SMO_WORK_DELETE_TREE_FILES: '[]',
+        SMO_WORK_DELETE_TREE_DIRECTORIES: '[]',
+        SMO_WORK_DELETE_ROOT_DIRECTORY: '0',
+      },
+    },
+  );
+}
+
+interface ManagedWorkTree {
+  root: string;
+  files: string[];
+  directories: string[];
+}
+
+async function deleteWorkTreeByHandle(tree: ManagedWorkTree): Promise<void> {
+  const rootStats = await lstat(tree.root).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') {
+      return null;
+    }
+    throw error;
+  });
+  if (rootStats === null) {
+    return;
+  }
+  if (!rootStats.isDirectory() || rootStats.isSymbolicLink()) {
+    throw new Error('Managed work directory must remain a real directory during deletion');
+  }
+  if (process.platform !== 'win32') {
+    throw new Error(`Work output deletion is not supported on ${process.platform}`);
+  }
+
+  // The final output may already have been removed with its sibling assets.
+  // Every remaining entry is opened and revalidated by handle before unlink.
+  const files: string[] = [];
+  for (const relativePath of tree.files) {
+    const candidate = resolve(tree.root, relativePath);
+    assertInside(tree.root, candidate);
+    const stats = await lstat(candidate).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') {
+        return null;
+      }
+      throw error;
+    });
+    if (stats === null) {
+      continue;
+    }
+    if (!stats.isFile() || stats.isSymbolicLink()) {
+      throw new Error('Managed work tree file must remain a regular non-linked file');
+    }
+    files.push(relativePath);
+  }
+
+  await execFileAsync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', POWERSHELL_DELETE_BY_HANDLE_SCRIPT],
+    {
+      windowsHide: true,
+      maxBuffer: 1024 * 1024,
+      env: {
+        ...process.env,
+        SMO_WORK_DELETE_ROOT: tree.root,
+        SMO_WORK_DELETE_PATHS: '[]',
+        SMO_WORK_DELETE_TREE_FILES: JSON.stringify(files),
+        SMO_WORK_DELETE_TREE_DIRECTORIES: JSON.stringify(tree.directories),
+        SMO_WORK_DELETE_ROOT_DIRECTORY: '1',
       },
     },
   );
@@ -295,28 +387,27 @@ export class WorkService {
     if (work.status !== 'done' && work.status !== 'failed') {
       throw new Error('Only completed or failed works can be deleted');
     }
-    const segmentDirectory = await this.validateLongAudioSegmentDirectory(workId, work.mode);
+    const workTree = await this.inspectLongAudioWorkDirectory(workId, work.mode);
     if (work.outputPath !== null && work.outputPath.trim().length > 0) {
       await this.removeOutput(workId, work.mode, work.outputPath);
     } else if (work.status === 'failed' && work.outputPath === null) {
       await this.removeUntrackedOutput(workId, work.mode);
     }
-    if (segmentDirectory !== null) {
-      const remove = this.removeFile ?? rm;
-      await remove(segmentDirectory, { recursive: true, force: true });
+    if (workTree !== null) {
+      await deleteWorkTreeByHandle(workTree);
     }
     this.store.deleteWork(workId);
   }
 
-  private async validateLongAudioSegmentDirectory(
+  private async inspectLongAudioWorkDirectory(
     workId: string,
     mode: WorkMode,
-  ): Promise<string | null> {
+  ): Promise<ManagedWorkTree | null> {
     if (mode !== 'audio') {
       return null;
     }
     const root = resolve(this.outputDirectory);
-    const candidate = resolve(root, OUTPUT_RULES.audio.subdirectory, workId, 'segments');
+    const candidate = resolve(root, OUTPUT_RULES.audio.subdirectory, workId);
     assertInside(root, candidate);
     const stats = await lstat(candidate).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') {
@@ -328,21 +419,48 @@ export class WorkService {
       return null;
     }
     if (!stats.isDirectory() || stats.isSymbolicLink()) {
-      throw new Error('Work segment directory must be a real directory, not a symbolic link');
+      throw new Error('Managed work directory must be a real directory, not a symbolic link');
     }
     const realRoot = await realpath(root);
-    const realCandidate = await realpath(candidate);
-    assertInside(realRoot, realCandidate);
+    const workRoot = await realpath(candidate);
+    assertInside(realRoot, workRoot);
     const managedCandidate = resolve(
       realRoot,
       OUTPUT_RULES.audio.subdirectory,
       workId,
-      'segments',
     );
-    if (realCandidate !== managedCandidate) {
-      throw new Error('Work segment directory escapes its managed location');
+    if (workRoot !== managedCandidate) {
+      throw new Error('Managed work directory escapes its managed location');
     }
-    return realCandidate;
+
+    const tree: ManagedWorkTree = { root: workRoot, files: [], directories: [] };
+    const visit = async (directory: string, relativeDirectory: string): Promise<void> => {
+      const names = await readdir(directory);
+      names.sort();
+      for (const name of names) {
+        const assetPath = resolve(directory, name);
+        const relativePath = relativeDirectory === '' ? name : join(relativeDirectory, name);
+        const assetStats = await lstat(assetPath);
+        if (assetStats.isSymbolicLink()) {
+          throw new Error('Managed work tree entries must not be symbolic links or junctions');
+        }
+        const realAssetPath = await realpath(assetPath);
+        assertInside(workRoot, realAssetPath);
+        if (realAssetPath !== assetPath) {
+          throw new Error('Managed work tree entry escapes its validated parent directory');
+        }
+        if (assetStats.isFile()) {
+          tree.files.push(relativePath);
+        } else if (assetStats.isDirectory()) {
+          await visit(assetPath, relativePath);
+          tree.directories.push(relativePath);
+        } else {
+          throw new Error('Managed work tree entries must be regular files or directories');
+        }
+      }
+    };
+    await visit(workRoot, '');
+    return tree;
   }
 
   private async removeOutput(workId: string, mode: WorkMode, filePath: string): Promise<void> {

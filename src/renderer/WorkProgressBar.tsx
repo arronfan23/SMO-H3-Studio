@@ -73,7 +73,11 @@ export function WorkProgressBar({
     progress.max > 0
       ? Math.min(1, Math.max(0, progress.value / progress.max))
       : null;
-  const percent = ratio === null ? null : Math.round(ratio * 100);
+  const rawPercent = ratio === null ? null : Math.round(ratio * 100);
+  const percent =
+    rawPercent !== null && longAudio?.phase === 'sampling'
+      ? Math.min(99, rawPercent)
+      : rawPercent;
 
   const stageText = active && execution !== null && execution !== undefined
     ? execution.longAudio !== undefined

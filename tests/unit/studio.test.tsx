@@ -5,6 +5,8 @@ import { App } from '../../src/renderer/App';
 import { AudioDigitalHumanForm } from '../../src/renderer/AudioDigitalHumanForm';
 import { AudioRecorder } from '../../src/renderer/AudioRecorder';
 import { StudioPage } from '../../src/renderer/StudioPage';
+import { WorkProgressBar } from '../../src/renderer/WorkProgressBar';
+import { readWorkExecution, readWorkProgress } from '../../src/renderer/ui';
 import { SKILL_NAMES } from '../../src/shared/skills';
 import {
   AUTO_SKILL_OPTION,
@@ -5088,6 +5090,63 @@ describe('works and settings', () => {
       expect(bar).not.toHaveAttribute('aria-valuenow');
       expect(bar).toHaveClass('work-progress-indeterminate');
     }
+    expect(screen.queryByText(/\d+%/)).not.toBeInTheDocument();
+  });
+
+  test('caps the last sampling frame below 100 and switches assembling to indeterminate', () => {
+    const timestamp = '2026-10-26T08:02:00.000Z';
+    const samplingWork = createWork({
+      id: 'last-frame-work',
+      mode: 'audio',
+      status: 'running',
+      metadata: {
+        progress: { value: 4, max: 4 },
+        execution: {
+          stage: 'sampling',
+          updatedAt: timestamp,
+          lastProgressAt: timestamp,
+        },
+        longAudio: createLongAudioMetadata('sampling', 3),
+      },
+    });
+    const renderProgress = (work: Work) => (
+      <WorkProgressBar
+        status={work.status}
+        progress={readWorkProgress(work)}
+        execution={readWorkExecution(work)}
+        createdAt={work.createdAt}
+        now={Date.parse('2026-10-26T08:03:00.000Z')}
+        label={`生成进度 ${work.id}`}
+      />
+    );
+    const view = render(renderProgress(samplingWork));
+
+    const samplingBar = screen.getByRole('progressbar', { name: '生成进度 last-frame-work' });
+    expect(samplingBar).toHaveAttribute('aria-valuenow', '99');
+    expect(samplingBar).not.toHaveClass('work-progress-indeterminate');
+    expect(screen.getByText('99%')).toBeInTheDocument();
+    expect(screen.queryByText('100%')).not.toBeInTheDocument();
+
+    const assemblingWork = createWork({
+      id: 'last-frame-work',
+      mode: 'audio',
+      status: 'running',
+      metadata: {
+        progress: { value: 4, max: 4 },
+        execution: {
+          stage: 'finalizing',
+          updatedAt: timestamp,
+          lastProgressAt: timestamp,
+        },
+        longAudio: createLongAudioMetadata('assembling', null),
+      },
+    });
+    view.rerender(renderProgress(assemblingWork));
+
+    const assemblingBar = screen.getByRole('progressbar', { name: '生成进度 last-frame-work' });
+    expect(assemblingBar).not.toHaveAttribute('aria-valuenow');
+    expect(assemblingBar).toHaveClass('work-progress-indeterminate');
+    expect(screen.getByText('正在合成最终视频')).toBeInTheDocument();
     expect(screen.queryByText(/\d+%/)).not.toBeInTheDocument();
   });
 
