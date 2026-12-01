@@ -34,6 +34,7 @@ import {
 import type {
   AssembleLongAudioVideoInput,
   AssembleLongAudioVideoOptions,
+  VideoAssemblyExecutor,
 } from './video-assembly';
 import type {
   GenerationRequest,
@@ -41,6 +42,7 @@ import type {
   LongAudioWorkMetadata,
   VideoGenerationRequest,
   VideoMode,
+  Work,
   WorkExecutionState,
   WorkProgress,
   WorkStage,
@@ -91,6 +93,7 @@ export interface GenerationHandlerOptions {
     input: AssembleLongAudioVideoInput,
     options?: AssembleLongAudioVideoOptions,
   ) => Promise<void>;
+  videoValidationExecutor?: VideoAssemblyExecutor;
   ffmpegPath?: string | (() => string);
   modelDirectory?: string | (() => string);
 }
@@ -116,6 +119,23 @@ function resolveWorkflowPath(
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function collectRetryChain(
+  store: Pick<Store, 'getWork'>,
+  retryOf: string | undefined,
+): Work[] {
+  const works: Work[] = [];
+  const visited = new Set<string>();
+  let id = retryOf;
+  while (id !== undefined && id.length > 0 && !visited.has(id)) {
+    visited.add(id);
+    const work = store.getWork(id);
+    if (work === null) break;
+    works.push(work);
+    id = work.metadata?.retryOf;
+  }
+  return works;
 }
 
 function sanitizeRequest(request: VideoGenerationRequest): VideoGenerationRequest {
@@ -733,13 +753,13 @@ export function createGenerationHandler(
             acceleration,
             sourceAudioPath: stagedAudioPath!,
             outputDirectory,
-            previousWork: originalRetryOf === undefined
-              ? null
-              : store.getWork(originalRetryOf),
+            previousWorks: collectRetryChain(store, originalRetryOf),
             comfy,
             copyFile: copy,
             assemble: options.longAudioAssembler,
             ffmpegPath: options.ffmpegPath,
+            durationReader: readDuration,
+            videoValidationExecutor: options.videoValidationExecutor,
             signal: longAudioAbortController.signal,
             throwIfCancelled,
             interruptIfRequested,

@@ -494,6 +494,7 @@ describeWithRealFFmpeg('assembleLongAudioVideo', () => {
       ),
     ).rejects.toThrow(/FFmpeg video assembly failed.*injected FFmpeg failure/i);
 
+    expect(execute.mock.calls[0][1]).toContain('-xerror');
     await expectNoFile(outputPath);
     expect(
       (await readdir(root)).filter((name) => name.includes('.tmp.')),

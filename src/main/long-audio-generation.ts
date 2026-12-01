@@ -1,14 +1,20 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { copyFile, mkdir, realpath, stat } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
 import type {
   ComfyClient,
   ComfyExecutionUpdate,
   ComfyOutputFile,
   ComfyProgress,
 } from './comfy';
-import { DEFAULT_FFPROBE_PATH } from './audio-duration';
+import {
+  createFfprobeDurationReader,
+  DEFAULT_FFPROBE_PATH,
+  type AudioDurationReader,
+} from './audio-duration';
 import {
   audioFrameExpression,
   type LongAudioPlan,
@@ -19,6 +25,7 @@ import {
   assembleLongAudioVideo,
   type AssembleLongAudioVideoInput,
   type AssembleLongAudioVideoOptions,
+  type VideoAssemblyExecutor,
 } from './video-assembly';
 import { patchWorkflow } from '../shared/workflow';
 import { WORKFLOW_NODES, WORKFLOW_PATHS } from '../shared/workflow-nodes';
@@ -37,6 +44,20 @@ type WorkflowGraph = Record<
 >;
 
 type AudioRequest = VideoGenerationRequest & { mode: 'audio' };
+
+const VIDEO_DURATION_TOLERANCE_SECONDS = 1 / 24;
+const VIDEO_VALIDATION_TIMEOUT_MS = 30 * 60_000;
+const execFileAsync = promisify(execFile);
+
+const defaultVideoValidationExecute: VideoAssemblyExecutor = async (
+  filePath,
+  args,
+  options,
+) =>
+  execFileAsync(filePath, args, options) as Promise<{
+    stdout: string;
+    stderr: string;
+  }>;
 
 export interface AudioWorkflowSegment {
   index: number;
@@ -175,7 +196,7 @@ export interface RunLongAudioGenerationInput extends LongAudioGenerationCallback
   acceleration: SparkAcceleration;
   sourceAudioPath: string;
   outputDirectory: string;
-  previousWork?: Work | null;
+  previousWorks?: Work[];
   comfy: Pick<
     ComfyClient,
     'submit' | 'waitForCompletion' | 'history'
@@ -186,6 +207,8 @@ export interface RunLongAudioGenerationInput extends LongAudioGenerationCallback
     options?: AssembleLongAudioVideoOptions,
   ) => Promise<void>;
   ffmpegPath?: string | (() => string);
+  durationReader?: AudioDurationReader;
+  videoValidationExecutor?: VideoAssemblyExecutor;
   signal?: AbortSignal;
 }
 
@@ -205,7 +228,19 @@ function snapshot(metadata: LongAudioWorkMetadata): LongAudioWorkMetadata {
   };
 }
 
-async function assertVideoFile(filePath: string, label: string): Promise<void> {
+interface VideoValidationContext {
+  durationReader: AudioDurationReader;
+  execute: VideoAssemblyExecutor;
+  ffmpegPath: () => string;
+  signal?: AbortSignal;
+}
+
+async function assertVideoFile(
+  filePath: string,
+  label: string,
+  expectedDurationSeconds: number,
+  validation: VideoValidationContext,
+): Promise<void> {
   let details;
   try {
     details = await stat(filePath);
@@ -214,6 +249,60 @@ async function assertVideoFile(filePath: string, label: string): Promise<void> {
   }
   if (!details.isFile() || details.size === 0) {
     throw new Error(`${label} is empty or damaged: ${filePath}`);
+  }
+
+  try {
+    const { stderr } = await validation.execute(
+      validation.ffmpegPath(),
+      [
+        '-v',
+        'error',
+        '-xerror',
+        '-i',
+        filePath,
+        '-map',
+        '0:v:0',
+        '-f',
+        'null',
+        '-',
+      ],
+      {
+        timeout: VIDEO_VALIDATION_TIMEOUT_MS,
+        windowsHide: true,
+        ...(validation.signal === undefined
+          ? {}
+          : { signal: validation.signal }),
+      },
+    );
+    if (stderr.trim().length > 0) {
+      throw new Error(stderr.trim());
+    }
+  } catch (error) {
+    throw new Error(
+      `${label} is not decodable: ${errorMessage(error)}`,
+      { cause: error },
+    );
+  }
+
+  let actualDuration: number;
+  try {
+    actualDuration = await validation.durationReader(filePath);
+  } catch (error) {
+    throw new Error(
+      `${label} duration could not be read: ${errorMessage(error)}`,
+      { cause: error },
+    );
+  }
+  if (!Number.isFinite(actualDuration) || actualDuration <= 0) {
+    throw new Error(`${label} has an invalid duration: ${actualDuration}`);
+  }
+  if (
+    Math.abs(actualDuration - expectedDurationSeconds) >
+    VIDEO_DURATION_TOLERANCE_SECONDS + 1e-9
+  ) {
+    throw new Error(
+      `${label} duration ${actualDuration}s does not match expected ${expectedDurationSeconds}s within one frame`,
+    );
   }
 }
 
@@ -311,6 +400,27 @@ export async function runLongAudioGeneration(
   input: RunLongAudioGenerationInput,
 ): Promise<string> {
   const copy = input.copyFile ?? copyFile;
+  const readVideoDuration = input.durationReader ?? createFfprobeDurationReader();
+  const executeVideoValidation =
+    input.videoValidationExecutor ?? defaultVideoValidationExecute;
+  const resolveFfmpegPath = (): string => typeof input.ffmpegPath === 'function'
+    ? input.ffmpegPath()
+    : input.ffmpegPath ?? defaultFfmpegPath();
+  const validateVideo = (
+    filePath: string,
+    label: string,
+    expectedDurationMs: number,
+  ): Promise<void> => assertVideoFile(
+    filePath,
+    label,
+    expectedDurationMs / 1000,
+    {
+      durationReader: readVideoDuration,
+      execute: executeVideoValidation,
+      ffmpegPath: resolveFfmpegPath,
+      signal: input.signal,
+    },
+  );
   const metadata = createLongAudioWorkMetadata(input.plan, input.planHash);
   const segmentDirectory = managedSegmentDirectory(
     input.outputDirectory,
@@ -337,35 +447,64 @@ export async function runLongAudioGeneration(
 
   await mkdir(segmentDirectory, { recursive: true });
   let completed = 0;
-  const previousWorkId = input.previousWork?.id;
-  const previous = input.previousWork?.metadata?.longAudio;
-  if (
-    previousWorkId !== undefined &&
-    previous?.version === 1 &&
-    previous.planHash === input.planHash
-  ) {
+  let reuseSource: {
+    work: Work;
+    metadata: LongAudioWorkMetadata;
+    completed: number;
+  } | null = null;
+  for (const previousWork of input.previousWorks ?? []) {
+    input.throwIfCancelled();
+    const previous = previousWork.metadata?.longAudio;
+    if (previous?.version !== 1 || previous.planHash !== input.planHash) {
+      continue;
+    }
+    let validPrefix = 0;
     for (const planned of input.plan.segments) {
+      input.throwIfCancelled();
       const oldSegment = previous.segments?.[planned.index];
       if (!isMatchingCompletedSegment(oldSegment, planned)) break;
       if (!(await isManagedPreviousSegmentPath(
         input.outputDirectory,
-        previousWorkId,
+        previousWork.id,
         planned.index,
         oldSegment.outputPath,
       ))) {
         break;
       }
       try {
-        await assertVideoFile(
+        await validateVideo(
           oldSegment.outputPath,
           `Completed segment ${planned.index}`,
+          planned.durationMs + planned.tailMs,
         );
       } catch {
+        input.throwIfCancelled();
         break;
+      }
+      input.throwIfCancelled();
+      validPrefix += 1;
+    }
+    if (reuseSource === null || validPrefix > reuseSource.completed) {
+      reuseSource = { work: previousWork, metadata: previous, completed: validPrefix };
+    }
+    if (validPrefix === input.plan.segmentCount) break;
+  }
+
+  if (reuseSource !== null) {
+    for (const planned of input.plan.segments.slice(0, reuseSource.completed)) {
+      input.throwIfCancelled();
+      const oldSegment = reuseSource.metadata.segments[planned.index];
+      if (!isMatchingCompletedSegment(oldSegment, planned)) {
+        throw new Error(`Retry source changed at segment ${planned.index}`);
       }
       const destination = segmentPath(planned.index);
       await copy(oldSegment.outputPath, destination, constants.COPYFILE_EXCL);
-      await assertVideoFile(destination, `Copied segment ${planned.index}`);
+      await validateVideo(
+        destination,
+        `Copied segment ${planned.index}`,
+        planned.durationMs + planned.tailMs,
+      );
+      input.throwIfCancelled();
       metadata.segments[planned.index] = {
         ...metadata.segments[planned.index],
         status: 'done',
@@ -439,12 +578,21 @@ export async function runLongAudioGeneration(
       const files = await input.comfy.history(submitted.prompt_id);
       input.throwIfCancelled();
       const outputPath = input.resolveOutputPath(input.selectOutput(files));
-      await assertVideoFile(outputPath, `Segment ${index} output`);
+      await validateVideo(
+        outputPath,
+        `Segment ${index} output`,
+        planned.durationMs + planned.tailMs,
+      );
+      input.throwIfCancelled();
       const destination = segmentPath(index);
       if (resolve(outputPath) !== resolve(destination)) {
         await copy(outputPath, destination, constants.COPYFILE_EXCL);
       }
-      await assertVideoFile(destination, `Segment ${index} output`);
+      await validateVideo(
+        destination,
+        `Segment ${index} output`,
+        planned.durationMs + planned.tailMs,
+      );
       input.throwIfCancelled();
       segment.status = 'done';
       segment.outputPath = destination;
@@ -474,7 +622,14 @@ export async function runLongAudioGeneration(
       return segment.outputPath;
     });
     for (const [index, path] of segmentPaths.entries()) {
-      await assertVideoFile(path, `Segment ${index}`);
+      input.throwIfCancelled();
+      const planned = input.plan.segments[index];
+      await validateVideo(
+        path,
+        `Segment ${index}`,
+        planned.durationMs + planned.tailMs,
+      );
+      input.throwIfCancelled();
     }
     const assemble = input.assemble ?? assembleLongAudioVideo;
     await assemble({
@@ -482,12 +637,14 @@ export async function runLongAudioGeneration(
       sourceAudioPath: input.sourceAudioPath,
       plan: input.plan,
       outputPath: finalOutputPath,
-      ffmpegPath: typeof input.ffmpegPath === 'function'
-        ? input.ffmpegPath()
-        : input.ffmpegPath ?? defaultFfmpegPath(),
+      ffmpegPath: resolveFfmpegPath(),
     }, { signal: input.signal });
     input.throwIfCancelled();
-    await assertVideoFile(finalOutputPath, 'Assembled video');
+    await validateVideo(
+      finalOutputPath,
+      'Assembled video',
+      input.plan.finalDurationMs,
+    );
     input.throwIfCancelled();
     metadata.assembly = {
       status: 'done',

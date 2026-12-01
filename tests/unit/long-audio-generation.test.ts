@@ -1,10 +1,14 @@
 // @vitest-environment node
 
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import { createFfprobeDurationReader } from '../../src/main/audio-duration';
 import type {
   ComfyClient,
   ComfyExecutionUpdate,
@@ -39,6 +43,16 @@ const { finalStatControl } = vi.hoisted(() => ({
     wait: undefined as Promise<void> | undefined,
   },
 }));
+
+const execFileAsync = promisify(execFile);
+const DEFAULT_FFMPEG_PATH =
+  'G:\\H3Selflift整合包\\ComfyUI_SelfLift_Spark_SM120_CUDA130\\tools\\ffmpeg\\ffmpeg.exe';
+const FFMPEG_PATH = process.env.SMO_FFMPEG_PATH ?? DEFAULT_FFMPEG_PATH;
+const FFPROBE_PATH = process.env.SMO_FFPROBE_PATH ??
+  FFMPEG_PATH.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
+const realFfmpegTest = existsSync(FFMPEG_PATH) && existsSync(FFPROBE_PATH)
+  ? test
+  : test.skip;
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
@@ -88,6 +102,9 @@ class SerialFakeComfy {
   readonly gates = new Map<string, Deferred<void>>();
   readonly progressBySubmission = new Map<number, ComfyProgress[]>();
   readonly updatesBySubmission = new Map<number, ComfyExecutionUpdate[]>();
+  readonly segmentOutputSources = new Map<number, string>();
+  readonly videoDurations = new Map<string, number>();
+  private readonly expectedDurationByPrompt = new Map<string, number>();
   failAtSubmission?: number;
   emptyAtSubmission?: number;
   activePrompts = 0;
@@ -104,7 +121,12 @@ class SerialFakeComfy {
 
   async submit(workflow: unknown): Promise<ComfySubmitResult> {
     const promptId = `prompt-${this.submissions.length + 1}`;
-    this.submissions.push(structuredClone(workflow) as WorkflowGraph);
+    const graph = structuredClone(workflow) as WorkflowGraph;
+    this.submissions.push(graph);
+    this.expectedDurationByPrompt.set(
+      promptId,
+      graph['85']?.inputs.start_index === 24 ? 14 : 12,
+    );
     this.operations.push(`submit:${promptId}`);
     return { prompt_id: promptId, number: this.submissions.length, node_errors: {} };
   }
@@ -142,9 +164,19 @@ class SerialFakeComfy {
     const directory = join(this.outputDirectory, 'SMO-H3');
     await mkdir(directory, { recursive: true });
     const filename = `${promptId}.mp4`;
-    await writeFile(
-      join(directory, filename),
-      this.emptyAtSubmission === submissionIndex ? '' : `video-${promptId}`,
+    const outputPath = join(directory, filename);
+    const outputSource = this.segmentOutputSources.get(submissionIndex);
+    if (outputSource !== undefined) {
+      await copyFile(outputSource, outputPath);
+    } else {
+      await writeFile(
+        outputPath,
+        this.emptyAtSubmission === submissionIndex ? '' : `video-${promptId}`,
+      );
+    }
+    this.videoDurations.set(
+      outputPath,
+      this.expectedDurationByPrompt.get(promptId) ?? 12,
     );
     return [
       {
@@ -176,6 +208,8 @@ async function createHarness(
     beforeAssembly?: (input: AssembleLongAudioVideoInput) => Promise<void>;
     ffmpegPath?: string | (() => string);
     modelDirectory?: string | (() => string);
+    videoValidationExecute?: VideoAssemblyExecutor;
+    realVideoValidation?: boolean;
   } = {},
 ) {
   const directory = await mkdtemp(join(tmpdir(), 'smo-h3-long-audio-'));
@@ -195,6 +229,31 @@ async function createHarness(
   });
   await mediaRegistry.authorizeSelectedFile(audioPath);
   const comfy = new SerialFakeComfy(outputDirectory);
+  const videoValidationCalls: Array<{
+    filePath: string;
+    args: string[];
+    signal?: AbortSignal;
+  }> = [];
+  const defaultDurationReader = async (filePath: string): Promise<number> => {
+    if (!filePath.toLowerCase().endsWith('.mp4')) return 500;
+    const filename = basename(filePath);
+    if (filename === 'final.mp4') return 38;
+    if (filename === '002.mp4') return 14;
+    if (filename === '000.mp4' || filename === '001.mp4') return 12;
+    return comfy.videoDurations.get(filePath) ?? 12;
+  };
+  const defaultVideoValidationExecute: VideoAssemblyExecutor = async (
+    filePath,
+    args,
+    executeOptions,
+  ) => {
+    videoValidationCalls.push({
+      filePath,
+      args,
+      signal: executeOptions.signal,
+    });
+    return { stdout: '', stderr: '' };
+  };
   const events: JobEvent[] = [];
   const jobCoordinator = new JobCoordinator({
     onEvent: (event) => {
@@ -228,9 +287,12 @@ async function createHarness(
     mediaRegistry,
     uploadsDirectory,
     ensureReady: options.ensureReady,
-    durationReader: options.durationReader ?? (async () => 500),
+    durationReader: options.durationReader ?? defaultDurationReader,
     ffmpegPath: options.ffmpegPath,
     modelDirectory: options.modelDirectory,
+    videoValidationExecutor: options.realVideoValidation === true
+      ? undefined
+      : options.videoValidationExecute ?? defaultVideoValidationExecute,
     longAudioAssembler: async (
       input: AssembleLongAudioVideoInput,
       assemblyOptions?: { signal?: AbortSignal },
@@ -272,6 +334,7 @@ async function createHarness(
     retryWork,
     startGeneration,
     store,
+    videoValidationCalls,
   };
 }
 
@@ -293,6 +356,14 @@ function longAudio(work: Work): LongAudioWorkMetadata {
     throw new Error(`Work ${work.id} has no long audio metadata`);
   }
   return metadata as LongAudioWorkMetadata;
+}
+
+async function waitForSettledWork(store: Store, id: string): Promise<Work> {
+  await vi.waitFor(() => {
+    const status = store.getWork(id)?.status;
+    expect(status === 'done' || status === 'failed').toBe(true);
+  });
+  return store.getWork(id)!;
 }
 
 afterEach(async () => {
@@ -391,7 +462,7 @@ describe('long audio serial generation', () => {
     expect(work.metadata?.longAudio).toBeUndefined();
   });
 
-  test('resolves a dynamic ffmpeg path for the final assembly', async () => {
+  test('resolves a dynamic ffmpeg path for segment validation and final assembly', async () => {
     const ffmpegPath = join(tmpdir(), 'active-runtime', 'ffmpeg.exe');
     const resolveFfmpegPath = vi.fn(() => ffmpegPath);
     const harness = await createHarness({ ffmpegPath: resolveFfmpegPath });
@@ -406,7 +477,25 @@ describe('long audio serial generation', () => {
 
     expect(harness.assemblyCalls).toHaveLength(1);
     expect(harness.assemblyCalls[0].ffmpegPath).toBe(ffmpegPath);
-    expect(resolveFfmpegPath).toHaveBeenCalledTimes(1);
+    expect(harness.videoValidationCalls.length).toBeGreaterThan(0);
+    for (const call of harness.videoValidationCalls) {
+      expect(call.filePath).toBe(ffmpegPath);
+      expect(call.args).toEqual([
+        '-v',
+        'error',
+        '-xerror',
+        '-i',
+        expect.any(String),
+        '-map',
+        '0:v:0',
+        '-f',
+        'null',
+        '-',
+      ]);
+    }
+    expect(resolveFfmpegPath).toHaveBeenCalledTimes(
+      harness.videoValidationCalls.length + 1,
+    );
   });
 
   test('persists aggregate progress from the current segment real frame ratio', async () => {
@@ -511,6 +600,79 @@ describe('long audio resume and failures', () => {
       'video-prompt-1',
     );
     expect(await readFile(retried.outputPath!, 'utf8')).toBe('assembled-video');
+  });
+
+  test('a second consecutive retry reuses the original valid prefix after an orchestration failure', async () => {
+    let failBeforeOrchestration = false;
+    const harness = await createHarness({
+      ensureReady: async () => {
+        if (failBeforeOrchestration) {
+          throw new Error('orchestration unavailable');
+        }
+      },
+    });
+    harness.comfy.failAtSubmission = 2;
+    const original = await harness.startGeneration(harness.request);
+    const originalFailed = await waitForWork(harness.store, original.id, 'failed');
+    await vi.waitFor(() => expect(harness.jobCoordinator.activeCount).toBe(0));
+    expect(longAudio(originalFailed).segments.map((segment) => segment.status)).toEqual([
+      'done',
+      'done',
+      'failed',
+    ]);
+    harness.comfy.failAtSubmission = undefined;
+
+    failBeforeOrchestration = true;
+    const firstRetry = await harness.retryWork(original.id);
+    const firstRetryFailed = await waitForWork(harness.store, firstRetry.id, 'failed');
+    await vi.waitFor(() => expect(harness.jobCoordinator.activeCount).toBe(0));
+    expect(longAudio(firstRetryFailed).segments.map((segment) => segment.status)).toEqual([
+      'pending',
+      'pending',
+      'pending',
+    ]);
+    const cyclicMetadata = originalFailed.metadata!;
+    cyclicMetadata.retryOf = firstRetryFailed.id;
+    harness.store.updateWork(originalFailed.id, { metadata: cyclicMetadata });
+
+    failBeforeOrchestration = false;
+    const secondRetry = await harness.retryWork(firstRetry.id);
+    const secondRetryDone = await waitForWork(harness.store, secondRetry.id, 'done');
+    const metadata = longAudio(secondRetryDone);
+
+    expect(harness.comfy.submissions).toHaveLength(4);
+    expect(await readFile(metadata.segments[0].outputPath!, 'utf8')).toBe(
+      'video-prompt-1',
+    );
+    expect(await readFile(metadata.segments[1].outputPath!, 'utf8')).toBe(
+      'video-prompt-2',
+    );
+    expect(await readFile(metadata.segments[2].outputPath!, 'utf8')).toBe(
+      'video-prompt-4',
+    );
+  });
+
+  test('stops retry chain traversal at a missing record', async () => {
+    let failBeforeOrchestration = true;
+    const harness = await createHarness({
+      ensureReady: async () => {
+        if (failBeforeOrchestration) {
+          throw new Error('orchestration unavailable');
+        }
+      },
+    });
+    const original = await harness.startGeneration(harness.request);
+    const failed = await waitForWork(harness.store, original.id, 'failed');
+    await vi.waitFor(() => expect(harness.jobCoordinator.activeCount).toBe(0));
+    const metadata = failed.metadata!;
+    metadata.retryOf = 'missing-work';
+    harness.store.updateWork(failed.id, { metadata });
+
+    failBeforeOrchestration = false;
+    const retry = await harness.retryWork(original.id);
+    await waitForWork(harness.store, retry.id, 'done');
+
+    expect(harness.comfy.submissions).toHaveLength(3);
   });
 
   test('does not reuse completed segments when request parameters change', async () => {
@@ -629,6 +791,7 @@ describe('long audio resume and failures', () => {
     finalStatGate.resolve();
     const work = await waitForWork(harness.store, id, 'failed');
 
+    expect(harness.videoValidationCalls.at(-1)?.signal?.aborted).toBe(true);
     expect(work.error).toBe('Generation cancelled');
     expect(work.outputPath).toBeNull();
     expect(longAudio(work).assembly.status).toBe('failed');
@@ -686,6 +849,114 @@ describe('long audio resume and failures', () => {
     expect(harness.comfy.submissions).toHaveLength(2);
     expect(harness.assemblyCalls).toHaveLength(0);
     expect(longAudio(work).segments[1].status).toBe('failed');
+  });
+
+  realFfmpegTest('rejects a non-empty truncated MP4 before marking its segment done', async () => {
+    const readVideoDuration = createFfprobeDurationReader({
+      ffprobePath: FFPROBE_PATH,
+    });
+    const harness = await createHarness({
+      durationReader: async (filePath) =>
+        filePath.toLowerCase().endsWith('.mp4')
+          ? readVideoDuration(filePath)
+          : 500,
+      ffmpegPath: FFMPEG_PATH,
+      realVideoValidation: true,
+    });
+    const completePath = join(harness.directory, 'complete.mp4');
+    const truncatedPath = join(harness.directory, 'truncated.mp4');
+    await execFileAsync(FFMPEG_PATH, [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-nostdin',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=red:s=64x64:r=24:d=12',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      completePath,
+    ], { timeout: 30_000, windowsHide: true });
+    const bytes = await readFile(completePath);
+    await writeFile(
+      truncatedPath,
+      bytes.subarray(0, Math.floor(bytes.length * 0.65)),
+    );
+    expect((await readFile(truncatedPath)).byteLength).toBeGreaterThan(0);
+    harness.comfy.segmentOutputSources.set(0, truncatedPath);
+
+    const { id } = await harness.startGeneration(harness.request);
+    const work = await waitForSettledWork(harness.store, id);
+
+    expect(work.status).toBe('failed');
+    expect(work.outputPath).toBeNull();
+    expect(work.error).toMatch(/decode|decodable|damaged/i);
+    expect(longAudio(work).segments[0].status).toBe('failed');
+    expect(harness.comfy.submissions).toHaveLength(1);
+    expect(harness.assemblyCalls).toHaveLength(0);
+  }, 30_000);
+
+  test('rejects a decodable segment whose duration differs from the plan', async () => {
+    const harness = await createHarness({
+      durationReader: async (filePath) =>
+        filePath.toLowerCase().endsWith('.mp4') ? 11 : 500,
+    });
+
+    const { id } = await harness.startGeneration(harness.request);
+    const work = await waitForSettledWork(harness.store, id);
+
+    expect(work.status).toBe('failed');
+    expect(work.outputPath).toBeNull();
+    expect(work.error).toMatch(/duration/i);
+    expect(longAudio(work).segments[0].status).toBe('failed');
+    expect(harness.comfy.submissions).toHaveLength(1);
+    expect(harness.assemblyCalls).toHaveLength(0);
+  });
+
+  test('accepts a segment and final duration within one frame of the plan', async () => {
+    const harness = await createHarness({
+      durationReader: async (filePath) => {
+        if (!filePath.toLowerCase().endsWith('.mp4')) return 500;
+        const filename = basename(filePath);
+        const expected = filename === 'final.mp4'
+          ? 38
+          : filename === '002.mp4' || filename === 'prompt-3.mp4'
+            ? 14
+            : 12;
+        return expected + 1 / 24;
+      },
+    });
+
+    const { id } = await harness.startGeneration(harness.request);
+    const work = await waitForWork(harness.store, id, 'done');
+
+    expect(longAudio(work).segments.map((segment) => segment.status)).toEqual([
+      'done',
+      'done',
+      'done',
+    ]);
+  });
+
+  test('rejects a synthetic decode error without marking the segment done', async () => {
+    const harness = await createHarness({
+      videoValidationExecute: async () => {
+        throw new Error('synthetic decode failure');
+      },
+    });
+
+    const { id } = await harness.startGeneration(harness.request);
+    const work = await waitForSettledWork(harness.store, id);
+
+    expect(work.status).toBe('failed');
+    expect(work.outputPath).toBeNull();
+    expect(work.error).toMatch(/synthetic decode failure/i);
+    expect(longAudio(work).segments[0].status).toBe('failed');
+    expect(harness.comfy.submissions).toHaveLength(1);
+    expect(harness.assemblyCalls).toHaveLength(0);
   });
 
   test('does not finish when a segment is missing at assembly', async () => {

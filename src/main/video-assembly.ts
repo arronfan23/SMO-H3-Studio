@@ -126,6 +126,7 @@ export async function assembleLongAudioVideo(
     '-hide_banner',
     '-loglevel',
     'error',
+    '-xerror',
     '-nostdin',
     '-y',
   ];
