@@ -17,6 +17,7 @@ import {
 } from './audio-duration';
 import {
   audioFrameExpression,
+  audioSegmentFrameCount,
   type LongAudioPlan,
 } from './long-audio-plan';
 import type { SparkAcceleration } from './spark-acceleration';
@@ -409,11 +410,11 @@ export async function runLongAudioGeneration(
   const validateVideo = (
     filePath: string,
     label: string,
-    expectedDurationMs: number,
+    expectedDurationSeconds: number,
   ): Promise<void> => assertVideoFile(
     filePath,
     label,
-    expectedDurationMs / 1000,
+    expectedDurationSeconds,
     {
       durationReader: readVideoDuration,
       execute: executeVideoValidation,
@@ -475,7 +476,7 @@ export async function runLongAudioGeneration(
         await validateVideo(
           oldSegment.outputPath,
           `Completed segment ${planned.index}`,
-          planned.durationMs + planned.tailMs,
+          audioSegmentFrameCount(planned) / 24,
         );
       } catch {
         input.throwIfCancelled();
@@ -502,7 +503,7 @@ export async function runLongAudioGeneration(
       await validateVideo(
         destination,
         `Copied segment ${planned.index}`,
-        planned.durationMs + planned.tailMs,
+        audioSegmentFrameCount(planned) / 24,
       );
       input.throwIfCancelled();
       metadata.segments[planned.index] = {
@@ -581,7 +582,7 @@ export async function runLongAudioGeneration(
       await validateVideo(
         outputPath,
         `Segment ${index} output`,
-        planned.durationMs + planned.tailMs,
+        audioSegmentFrameCount(planned) / 24,
       );
       input.throwIfCancelled();
       const destination = segmentPath(index);
@@ -591,7 +592,7 @@ export async function runLongAudioGeneration(
       await validateVideo(
         destination,
         `Segment ${index} output`,
-        planned.durationMs + planned.tailMs,
+        audioSegmentFrameCount(planned) / 24,
       );
       input.throwIfCancelled();
       segment.status = 'done';
@@ -627,7 +628,7 @@ export async function runLongAudioGeneration(
       await validateVideo(
         path,
         `Segment ${index}`,
-        planned.durationMs + planned.tailMs,
+        audioSegmentFrameCount(planned) / 24,
       );
       input.throwIfCancelled();
     }
@@ -643,7 +644,7 @@ export async function runLongAudioGeneration(
     await validateVideo(
       finalOutputPath,
       'Assembled video',
-      input.plan.finalDurationMs,
+      input.plan.finalDurationMs / 1000,
     );
     input.throwIfCancelled();
     metadata.assembly = {

@@ -571,6 +571,25 @@ test('36-second audio generates three ordered segments and one playable 38-secon
     expect(existsSync(finished.outputPath!)).toBe(true);
     expect(await readdir(join(dataDirectory, 'uploads'))).toEqual([]);
 
+    for (const [index, expectedFrames] of [294, 294, 342].entries()) {
+      const segmentPath =
+        finished.metadata?.longAudio?.segments[index].outputPath;
+      expect(typeof segmentPath).toBe('string');
+      const { stdout } = await execFileAsync(FFPROBE_PATH, [
+        '-v',
+        'error',
+        '-show_entries',
+        'stream=codec_type,nb_frames:format=duration',
+        '-of',
+        'json',
+        segmentPath!,
+      ]);
+      const probe = JSON.parse(stdout) as FfprobeInfo;
+      const video = probe.streams.find((stream) => stream.codec_type === 'video');
+      expect(Number(video?.nb_frames)).toBe(expectedFrames);
+      expect(Number(probe.format.duration)).toBeCloseTo(expectedFrames / 24, 6);
+    }
+
     const { stdout } = await execFileAsync(FFPROBE_PATH, [
       '-v',
       'error',

@@ -125,7 +125,7 @@ class SerialFakeComfy {
     this.submissions.push(graph);
     this.expectedDurationByPrompt.set(
       promptId,
-      graph['85']?.inputs.start_index === 24 ? 14 : 12,
+      graph['85']?.inputs.start_index === 24 ? 342 / 24 : 294 / 24,
     );
     this.operations.push(`submit:${promptId}`);
     return { prompt_id: promptId, number: this.submissions.length, node_errors: {} };
@@ -238,9 +238,9 @@ async function createHarness(
     if (!filePath.toLowerCase().endsWith('.mp4')) return 500;
     const filename = basename(filePath);
     if (filename === 'final.mp4') return 38;
-    if (filename === '002.mp4') return 14;
-    if (filename === '000.mp4' || filename === '001.mp4') return 12;
-    return comfy.videoDurations.get(filePath) ?? 12;
+    if (filename === '002.mp4') return 342 / 24;
+    if (filename === '000.mp4' || filename === '001.mp4') return 294 / 24;
+    return comfy.videoDurations.get(filePath) ?? 294 / 24;
   };
   const defaultVideoValidationExecute: VideoAssemblyExecutor = async (
     filePath,
@@ -900,10 +900,35 @@ describe('long audio resume and failures', () => {
     expect(harness.assemblyCalls).toHaveLength(0);
   }, 30_000);
 
-  test('rejects a decodable segment whose duration differs from the plan', async () => {
+  test('accepts legal 294-frame body segments and a 342-frame final segment', async () => {
+    const harness = await createHarness({
+      durationReader: async (filePath) => {
+        if (!filePath.toLowerCase().endsWith('.mp4')) return 500;
+        const filename = basename(filePath);
+        if (filename === 'final.mp4') return 38;
+        return filename === '002.mp4' || filename === 'prompt-3.mp4'
+          ? 342 / 24
+          : 294 / 24;
+      },
+    });
+
+    const { id } = await harness.startGeneration(harness.request);
+    const work = await waitForSettledWork(harness.store, id);
+
+    expect(work.status).toBe('done');
+    expect(longAudio(work).segments.map((segment) => segment.status)).toEqual([
+      'done',
+      'done',
+      'done',
+    ]);
+    expect(harness.comfy.submissions).toHaveLength(3);
+    expect(harness.assemblyCalls).toHaveLength(1);
+  });
+
+  test('rejects a decodable segment beyond the legal H3 grid tolerance', async () => {
     const harness = await createHarness({
       durationReader: async (filePath) =>
-        filePath.toLowerCase().endsWith('.mp4') ? 11 : 500,
+        filePath.toLowerCase().endsWith('.mp4') ? 294 / 24 + 2 / 24 : 500,
     });
 
     const { id } = await harness.startGeneration(harness.request);
@@ -917,7 +942,7 @@ describe('long audio resume and failures', () => {
     expect(harness.assemblyCalls).toHaveLength(0);
   });
 
-  test('accepts a segment and final duration within one frame of the plan', async () => {
+  test('accepts H3 grid segment durations within one frame', async () => {
     const harness = await createHarness({
       durationReader: async (filePath) => {
         if (!filePath.toLowerCase().endsWith('.mp4')) return 500;
@@ -925,8 +950,8 @@ describe('long audio resume and failures', () => {
         const expected = filename === 'final.mp4'
           ? 38
           : filename === '002.mp4' || filename === 'prompt-3.mp4'
-            ? 14
-            : 12;
+            ? 342 / 24
+            : 294 / 24;
         return expected + 1 / 24;
       },
     });

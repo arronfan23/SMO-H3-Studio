@@ -4,7 +4,9 @@ import {
   LONG_AUDIO_FINAL_TAIL_MS,
   LONG_AUDIO_SEGMENT_MS,
   audioFrameExpression,
+  audioSegmentFrameCount,
   planAudio,
+  type AudioSegmentPlan,
 } from '../../src/main/long-audio-plan';
 
 describe('planAudio', () => {
@@ -127,5 +129,21 @@ describe('audioFrameExpression', () => {
 
   test('appends 48 frames only for the final segment', () => {
     expect(audioFrameExpression(true)).toBe(`${baseExpression} + 48`);
+  });
+
+  test('computes the H3 17k+5 frame grid and final tail', () => {
+    const plan = planAudio({ trimStartMs: 0, durationMs: 36_000 });
+
+    expect(plan.segments.map((segment) => audioSegmentFrameCount(segment))).toEqual([
+      294,
+      294,
+      342,
+    ]);
+    expect(audioSegmentFrameCount({
+      index: 0,
+      startMs: 0,
+      durationMs: 4_000,
+      tailMs: 0,
+    } satisfies AudioSegmentPlan)).toBe(107);
   });
 });

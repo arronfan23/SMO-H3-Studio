@@ -55,3 +55,9 @@ const AUDIO_FRAME_EXPRESSION =
 export function audioFrameExpression(includeFinalTail: boolean): string {
   return `${AUDIO_FRAME_EXPRESSION}${includeFinalTail ? ' + 48' : ''}`;
 }
+
+export function audioSegmentFrameCount(segment: AudioSegmentPlan): number {
+  const rounded = Math.max(5, Math.round((segment.durationMs / 1000) * 24));
+  const gridAdjustment = ((5 - (rounded % 17)) % 17 + 17) % 17;
+  return rounded + gridAdjustment + (segment.tailMs > 0 ? 48 : 0);
+}
