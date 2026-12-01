@@ -146,4 +146,19 @@ describe('audioFrameExpression', () => {
       tailMs: 0,
     } satisfies AudioSegmentPlan)).toBe(107);
   });
+
+  test('uses Python ties-to-even rounding before the grid and final tail', () => {
+    const frameCount = (frames: number, tailMs = 0): number =>
+      audioSegmentFrameCount({
+        index: 0,
+        startMs: 0,
+        durationMs: (frames / 24) * 1000,
+        tailMs,
+      });
+
+    expect(frameCount(22.5)).toBe(22);
+    // 23.5 rounds to even 24, then advances to the next 17k+5 frame.
+    expect(frameCount(23.5)).toBe(39);
+    expect(frameCount(22.5, LONG_AUDIO_FINAL_TAIL_MS)).toBe(70);
+  });
 });

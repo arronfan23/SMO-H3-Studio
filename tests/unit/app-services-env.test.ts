@@ -1,5 +1,6 @@
 // @vitest-environment node
 
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
@@ -9,6 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { app, dialog } from 'electron';
 import {
@@ -33,6 +35,12 @@ import type { EnvironmentPaths } from '../../src/shared/environment';
 import * as downloadModule from '../../src/main/download';
 import { MediaComponentService } from '../../src/main/media-components';
 import rawMediaComponentManifest from '../../resources/environment/media-components.json';
+import { audioSegmentFrameCount } from '../../src/main/long-audio-plan';
+
+const execFileAsync = promisify(execFile);
+const LONG_AUDIO_FFMPEG_PATH = process.env.SMO_FFMPEG_PATH ??
+  'G:\\H3Selflift整合包\\ComfyUI_SelfLift_Spark_SM120_CUDA130\\tools\\ffmpeg\\ffmpeg.exe';
+const LONG_AUDIO_RUNTIME_ROOT = dirname(dirname(dirname(LONG_AUDIO_FFMPEG_PATH)));
 
 const { protocolRegisterFileProtocol, electronAppState, legacyEnvironment } =
   vi.hoisted(() => ({
@@ -90,7 +98,13 @@ vi.mock('../../src/main/audio-duration', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/main/audio-duration')>();
   return {
     ...actual,
-    createFfprobeDurationReader: () => async () => 60,
+    createFfprobeDurationReader: (
+      options?: Parameters<typeof actual.createFfprobeDurationReader>[0],
+    ) => {
+      const readActualDuration = actual.createFfprobeDurationReader(options);
+      return async (filePath: string) =>
+        filePath.toLowerCase().endsWith('.mp4') ? readActualDuration(filePath) : 60;
+    },
   };
 });
 
@@ -98,11 +112,14 @@ vi.mock('../../src/main/video-assembly', () => ({
   assembleLongAudioVideo: async (input: {
     ffmpegPath: string;
     outputPath: string;
+    plan: { finalDurationMs: number };
   }) => {
     longAudioAssemblies.push(input);
-    const { mkdir, writeFile } = await import('node:fs/promises');
-    await mkdir(dirname(input.outputPath), { recursive: true });
-    await writeFile(input.outputPath, 'production-assembly');
+    await writeH3GridMp4(
+      input.outputPath,
+      input.ffmpegPath,
+      (input.plan.finalDurationMs / 1000) * 24,
+    );
   },
 }));
 
@@ -112,6 +129,32 @@ async function useDataDirectory(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'smo-env-'));
   cleanups.push(() => rm(directory, { recursive: true, force: true }));
   return directory;
+}
+
+async function writeH3GridMp4(
+  outputPath: string,
+  ffmpegPath: string,
+  frameCount: number,
+): Promise<void> {
+  await mkdir(dirname(outputPath), { recursive: true });
+  await execFileAsync(ffmpegPath, [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-nostdin',
+    '-y',
+    '-f',
+    'lavfi',
+    '-i',
+    `testsrc=duration=${frameCount / 24}:size=64x64:rate=24`,
+    '-frames:v',
+    String(frameCount),
+    '-c:v',
+    'libx264',
+    '-pix_fmt',
+    'yuv420p',
+    outputPath,
+  ], { timeout: 30_000, windowsHide: true });
 }
 
 async function startHttpServer(
@@ -189,13 +232,14 @@ function mockHardware(gpu = 'Env GPU') {
 function writeMediaEnvironmentConfig(
   dataDirectory: string,
   modelDirectory: string,
+  runtimeRoot = join(dataDirectory, 'runtime', 'sm120'),
 ): Promise<void> {
   return writeFile(
     join(dataDirectory, 'environment.json'),
     JSON.stringify({
       schemaVersion: 1,
       runtimeId: 'sm120',
-      runtimeRoot: join(dataDirectory, 'runtime', 'sm120'),
+      runtimeRoot,
       modelDirectory,
       outputDirectory: join(dataDirectory, 'output'),
       profile: 'balanced-16gb',
@@ -535,8 +579,8 @@ describe('createAppServices environment integration', () => {
   test('wires the active runtime ffmpeg and model directory into long audio generation', async () => {
     const dataDirectory = await useDataDirectory();
     const modelDirectory = await useDataDirectory();
-    await writeMediaEnvironmentConfig(dataDirectory, modelDirectory);
-    const runtimeRoot = join(dataDirectory, 'runtime', 'sm120');
+    const runtimeRoot = LONG_AUDIO_RUNTIME_ROOT;
+    await writeMediaEnvironmentConfig(dataDirectory, modelDirectory, runtimeRoot);
     const outputDirectory = join(dataDirectory, 'output');
     const previousFfmpegPath = process.env.SMO_FFMPEG_PATH;
     const previousFfprobePath = process.env.SMO_FFPROBE_PATH;
@@ -579,9 +623,18 @@ describe('createAppServices environment integration', () => {
       vi.spyOn(services.comfy, 'waitForCompletion').mockResolvedValue(undefined),
       vi.spyOn(services.comfy, 'history').mockImplementation(async (promptId) => {
         const directory = join(outputDirectory, 'SMO-H3');
-        await mkdir(directory, { recursive: true });
         const filename = `${promptId}.mp4`;
-        await writeFile(join(directory, filename), `video-${promptId}`);
+        const segmentIndex = Number(promptId.slice('production-'.length)) - 1;
+        await writeH3GridMp4(
+          join(directory, filename),
+          join(runtimeRoot, 'tools', 'ffmpeg', 'ffmpeg.exe'),
+          audioSegmentFrameCount({
+            index: segmentIndex,
+            startMs: segmentIndex * 12_000,
+            durationMs: 12_000,
+            tailMs: segmentIndex === 2 ? 2_000 : 0,
+          }),
+        );
         return [{
           nodeId: '65',
           kind: 'gifs',
@@ -619,7 +672,7 @@ describe('createAppServices environment integration', () => {
     const { id } = await services.startGeneration(request);
     await vi.waitFor(() => {
       expect(services.store.getWork(id)?.status).toBe('done');
-    });
+    }, { timeout: 30_000 });
     const work = services.store.getWork(id)!;
 
     expect(submissionCount).toBe(3);
@@ -640,7 +693,7 @@ describe('createAppServices environment integration', () => {
       planHash: expectedPlanHash,
       phase: 'done',
     });
-  });
+  }, 30_000);
 
   test('installs image models under the active ComfyUI root and speech under its component root', async () => {
     const dataDirectory = await useDataDirectory();

@@ -56,8 +56,19 @@ export function audioFrameExpression(includeFinalTail: boolean): string {
   return `${AUDIO_FRAME_EXPRESSION}${includeFinalTail ? ' + 48' : ''}`;
 }
 
+function roundTiesToEven(value: number): number {
+  const lower = Math.floor(value);
+  const fraction = value - lower;
+  if (fraction < 0.5) return lower;
+  if (fraction > 0.5) return lower + 1;
+  return lower % 2 === 0 ? lower : lower + 1;
+}
+
 export function audioSegmentFrameCount(segment: AudioSegmentPlan): number {
-  const rounded = Math.max(5, Math.round((segment.durationMs / 1000) * 24));
+  const rounded = Math.max(
+    5,
+    roundTiesToEven((segment.durationMs / 1000) * 24),
+  );
   const gridAdjustment = ((5 - (rounded % 17)) % 17 + 17) % 17;
   return rounded + gridAdjustment + (segment.tailMs > 0 ? 48 : 0);
 }
