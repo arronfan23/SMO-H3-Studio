@@ -8,6 +8,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
+  H3_DECODER_TAIL_PADDING_FRAMES,
   LONG_AUDIO_FINAL_TAIL_MS,
   audioFrameExpression,
   audioSegmentFrameCount,
@@ -209,12 +210,14 @@ function h3SegmentOutputTiming(
     throw new Error('Invalid long-audio segment timing in submitted prompt');
   }
   const includeFinalTail = expression === audioFrameExpression(true);
-  const frameCount = audioSegmentFrameCount({
+  const targetFrameCount = audioSegmentFrameCount({
     index: Number(segmentMatch[1]),
     startMs: startSeconds * 1000,
     durationMs: durationSeconds * 1000,
     tailMs: includeFinalTail ? LONG_AUDIO_FINAL_TAIL_MS : 0,
   });
+  const frameCount = targetFrameCount +
+    (includeFinalTail ? H3_DECODER_TAIL_PADDING_FRAMES : 0);
   return { durationSeconds: frameCount / 24, frameCount };
 }
 

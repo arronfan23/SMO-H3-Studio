@@ -925,10 +925,41 @@ describe('long audio resume and failures', () => {
     expect(harness.assemblyCalls).toHaveLength(1);
   });
 
-  test('rejects a decodable segment beyond the legal H3 grid tolerance', async () => {
+  test('accepts a 345-frame final segment with three decoder-tail padding frames', async () => {
     const harness = await createHarness({
-      durationReader: async (filePath) =>
-        filePath.toLowerCase().endsWith('.mp4') ? 294 / 24 + 2 / 24 : 500,
+      durationReader: async (filePath) => {
+        if (!filePath.toLowerCase().endsWith('.mp4')) return 500;
+        const filename = basename(filePath);
+        if (filename === 'final.mp4') return 38;
+        return filename === '002.mp4' || filename === 'prompt-3.mp4'
+          ? 345 / 24
+          : 294 / 24;
+      },
+    });
+
+    const { id } = await harness.startGeneration(harness.request);
+    const work = await waitForSettledWork(harness.store, id);
+
+    expect(work.status).toBe('done');
+    expect(longAudio(work).segments.map((segment) => segment.status)).toEqual([
+      'done',
+      'done',
+      'done',
+    ]);
+    expect(harness.comfy.submissions).toHaveLength(3);
+    expect(harness.assemblyCalls).toHaveLength(1);
+  });
+
+  test('rejects a 349-frame final segment beyond three decoder-tail padding frames', async () => {
+    const harness = await createHarness({
+      durationReader: async (filePath) => {
+        if (!filePath.toLowerCase().endsWith('.mp4')) return 500;
+        const filename = basename(filePath);
+        if (filename === 'final.mp4') return 38;
+        return filename === '002.mp4' || filename === 'prompt-3.mp4'
+          ? 349 / 24
+          : 294 / 24;
+      },
     });
 
     const { id } = await harness.startGeneration(harness.request);
@@ -937,8 +968,8 @@ describe('long audio resume and failures', () => {
     expect(work.status).toBe('failed');
     expect(work.outputPath).toBeNull();
     expect(work.error).toMatch(/duration/i);
-    expect(longAudio(work).segments[0].status).toBe('failed');
-    expect(harness.comfy.submissions).toHaveLength(1);
+    expect(longAudio(work).segments[2].status).toBe('failed');
+    expect(harness.comfy.submissions).toHaveLength(3);
     expect(harness.assemblyCalls).toHaveLength(0);
   });
 
@@ -964,6 +995,32 @@ describe('long audio resume and failures', () => {
       'done',
       'done',
     ]);
+  });
+
+  test('rejects a 293-frame body segment below the 294-frame target grid', async () => {
+    const harness = await createHarness({
+      durationReader: async (filePath) => {
+        if (!filePath.toLowerCase().endsWith('.mp4')) return 500;
+        const filename = basename(filePath);
+        if (filename === 'final.mp4') return 38;
+        if (filename === '000.mp4' || filename === 'prompt-1.mp4') {
+          return 293 / 24;
+        }
+        return filename === '002.mp4' || filename === 'prompt-3.mp4'
+          ? 342 / 24
+          : 294 / 24;
+      },
+    });
+
+    const { id } = await harness.startGeneration(harness.request);
+    const work = await waitForSettledWork(harness.store, id);
+
+    expect(work.status).toBe('failed');
+    expect(work.outputPath).toBeNull();
+    expect(work.error).toMatch(/duration/i);
+    expect(longAudio(work).segments[0].status).toBe('failed');
+    expect(harness.comfy.submissions).toHaveLength(1);
+    expect(harness.assemblyCalls).toHaveLength(0);
   });
 
   test('rejects a synthetic decode error without marking the segment done', async () => {
@@ -1053,5 +1110,60 @@ describe('long audio resume and failures', () => {
       'done',
     ]);
     expect(await readFile(retried.outputPath!, 'utf8')).toBe('assembled-after-retry');
+  });
+
+  test('reuses a valid raw H3 output from an old failed segment without a new prompt', async () => {
+    let failAssembly = true;
+    const harness = await createHarness({
+      assemblyExecute: async (_filePath, args) => {
+        if (failAssembly) throw new Error('assembly-only failure');
+        await writeFile(args.at(-1)!, 'assembled-after-failed-segment-reuse');
+        return { stdout: '', stderr: '' };
+      },
+    });
+    const original = await harness.startGeneration(harness.request);
+    const failed = await waitForWork(harness.store, original.id, 'failed');
+    const oldMetadata = longAudio(failed);
+    expect(oldMetadata.segments.map((segment) => segment.status)).toEqual([
+      'done',
+      'done',
+      'done',
+    ]);
+
+    const oldManagedPath = oldMetadata.segments[2].outputPath!;
+    const rawPath = join(
+      harness.outputDirectory,
+      'SMO-H3',
+      original.id,
+      'segments',
+      'segment-2_00001.mp4',
+    );
+    await copyFile(oldManagedPath, rawPath);
+    await rm(oldManagedPath);
+    harness.comfy.videoDurations.set(rawPath, 345 / 24);
+    const metadata = failed.metadata!;
+    metadata.longAudio = oldMetadata;
+    metadata.longAudio.segments[2].status = 'failed';
+    metadata.longAudio.segments[2].outputPath = null;
+    metadata.longAudio.segments[2].error =
+      'Segment 2 output duration 14.375s does not match expected 14.25s within one frame';
+    harness.store.updateWork(original.id, { metadata });
+    failAssembly = false;
+
+    const retry = await harness.retryWork(original.id);
+    const retried = await waitForWork(harness.store, retry.id, 'done');
+    const retriedMetadata = longAudio(retried);
+
+    expect(harness.comfy.submissions).toHaveLength(3);
+    expect(retriedMetadata.segments[2].promptId).toBe(
+      oldMetadata.segments[2].promptId,
+    );
+    expect(retriedMetadata.segments[2].outputPath).toContain(retry.id);
+    expect(await readFile(retriedMetadata.segments[2].outputPath!, 'utf8')).toBe(
+      'video-prompt-3',
+    );
+    expect(await readFile(retried.outputPath!, 'utf8')).toBe(
+      'assembled-after-failed-segment-reuse',
+    );
   });
 });

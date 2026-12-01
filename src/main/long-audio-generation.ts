@@ -16,6 +16,7 @@ import {
   type AudioDurationReader,
 } from './audio-duration';
 import {
+  H3_DECODER_TAIL_PADDING_FRAMES,
   audioFrameExpression,
   audioSegmentFrameCount,
   type LongAudioPlan,
@@ -236,11 +237,30 @@ interface VideoValidationContext {
   signal?: AbortSignal;
 }
 
+interface VideoDurationTolerance {
+  earlySeconds: number;
+  lateSeconds: number;
+  expectation: string;
+}
+
+const ONE_FRAME_DURATION_TOLERANCE: VideoDurationTolerance = {
+  earlySeconds: VIDEO_DURATION_TOLERANCE_SECONDS,
+  lateSeconds: VIDEO_DURATION_TOLERANCE_SECONDS,
+  expectation: 'within one frame',
+};
+
+const H3_SEGMENT_DURATION_TOLERANCE: VideoDurationTolerance = {
+  earlySeconds: 0,
+  lateSeconds: H3_DECODER_TAIL_PADDING_FRAMES / 24,
+  expectation: `on the target grid with up to ${H3_DECODER_TAIL_PADDING_FRAMES} decoder-tail padding frames`,
+};
+
 async function assertVideoFile(
   filePath: string,
   label: string,
   expectedDurationSeconds: number,
   validation: VideoValidationContext,
+  tolerance: VideoDurationTolerance = ONE_FRAME_DURATION_TOLERANCE,
 ): Promise<void> {
   let details;
   try {
@@ -297,12 +317,13 @@ async function assertVideoFile(
   if (!Number.isFinite(actualDuration) || actualDuration <= 0) {
     throw new Error(`${label} has an invalid duration: ${actualDuration}`);
   }
+  const durationDelta = actualDuration - expectedDurationSeconds;
   if (
-    Math.abs(actualDuration - expectedDurationSeconds) >
-    VIDEO_DURATION_TOLERANCE_SECONDS + 1e-9
+    durationDelta < -tolerance.earlySeconds - 1e-9 ||
+    durationDelta > tolerance.lateSeconds + 1e-9
   ) {
     throw new Error(
-      `${label} duration ${actualDuration}s does not match expected ${expectedDurationSeconds}s within one frame`,
+      `${label} duration ${actualDuration}s does not match expected ${expectedDurationSeconds}s ${tolerance.expectation}`,
     );
   }
 }
@@ -337,6 +358,17 @@ function managedSegmentPath(
   );
 }
 
+function rawH3SegmentPath(
+  outputDirectory: string,
+  workId: string,
+  index: number,
+): string {
+  return join(
+    managedSegmentDirectory(outputDirectory, workId),
+    `segment-${index}_00001.mp4`,
+  );
+}
+
 function isContainedPath(root: string, candidate: string): boolean {
   const relativePath = relative(root, candidate);
   return (
@@ -353,8 +385,16 @@ async function isManagedPreviousSegmentPath(
   index: number,
   candidate: string,
 ): Promise<boolean> {
-  const expected = managedSegmentPath(outputDirectory, previousWorkId, index);
-  if (resolve(candidate) !== resolve(expected)) return false;
+  const managed = managedSegmentPath(outputDirectory, previousWorkId, index);
+  const raw = rawH3SegmentPath(outputDirectory, previousWorkId, index);
+  const resolvedCandidate = resolve(candidate);
+  if (
+    resolvedCandidate !== resolve(managed) &&
+    resolvedCandidate !== resolve(raw)
+  ) {
+    return false;
+  }
+  const expected = resolvedCandidate === resolve(managed) ? managed : raw;
 
   const outputRoot = join(outputDirectory, 'SMO-H3');
   const previousRoot = managedSegmentDirectory(outputDirectory, previousWorkId);
@@ -374,18 +414,16 @@ async function isManagedPreviousSegmentPath(
   }
 }
 
-function isMatchingCompletedSegment(
+function isMatchingReusableSegment(
   segment: LongAudioSegmentMetadata | undefined,
   planned: LongAudioPlan['segments'][number],
-): segment is LongAudioSegmentMetadata & { outputPath: string } {
+): segment is LongAudioSegmentMetadata {
   return (
-    segment?.status === 'done' &&
+    (segment?.status === 'done' || segment?.status === 'failed') &&
     segment.index === planned.index &&
     segment.start === planned.startMs &&
     segment.duration === planned.durationMs &&
-    segment.tail === planned.tailMs &&
-    typeof segment.outputPath === 'string' &&
-    segment.outputPath.length > 0
+    segment.tail === planned.tailMs
   );
 }
 
@@ -422,6 +460,22 @@ export async function runLongAudioGeneration(
       signal: input.signal,
     },
   );
+  const validateSegmentVideo = (
+    filePath: string,
+    label: string,
+    planned: LongAudioPlan['segments'][number],
+  ): Promise<void> => assertVideoFile(
+    filePath,
+    label,
+    audioSegmentFrameCount(planned) / 24,
+    {
+      durationReader: readVideoDuration,
+      execute: executeVideoValidation,
+      ffmpegPath: resolveFfmpegPath,
+      signal: input.signal,
+    },
+    H3_SEGMENT_DURATION_TOLERANCE,
+  );
   const metadata = createLongAudioWorkMetadata(input.plan, input.planHash);
   const segmentDirectory = managedSegmentDirectory(
     input.outputDirectory,
@@ -452,6 +506,7 @@ export async function runLongAudioGeneration(
     work: Work;
     metadata: LongAudioWorkMetadata;
     completed: number;
+    paths: string[];
   } | null = null;
   for (const previousWork of input.previousWorks ?? []) {
     input.throwIfCancelled();
@@ -460,33 +515,56 @@ export async function runLongAudioGeneration(
       continue;
     }
     let validPrefix = 0;
+    const validPaths: string[] = [];
     for (const planned of input.plan.segments) {
       input.throwIfCancelled();
       const oldSegment = previous.segments?.[planned.index];
-      if (!isMatchingCompletedSegment(oldSegment, planned)) break;
-      if (!(await isManagedPreviousSegmentPath(
-        input.outputDirectory,
-        previousWork.id,
-        planned.index,
-        oldSegment.outputPath,
-      ))) {
-        break;
+      if (!isMatchingReusableSegment(oldSegment, planned)) break;
+      const candidates =
+        typeof oldSegment.outputPath === 'string' && oldSegment.outputPath.length > 0
+          ? [oldSegment.outputPath]
+          : oldSegment.status === 'failed'
+            // Older validation failures did not persist outputPath. Recover
+            // only the managed copy or ComfyUI's deterministic raw filename.
+            ? [
+                managedSegmentPath(input.outputDirectory, previousWork.id, planned.index),
+                rawH3SegmentPath(input.outputDirectory, previousWork.id, planned.index),
+              ]
+            : [];
+      let validPath: string | null = null;
+      for (const candidate of candidates) {
+        if (!(await isManagedPreviousSegmentPath(
+          input.outputDirectory,
+          previousWork.id,
+          planned.index,
+          candidate,
+        ))) {
+          continue;
+        }
+        try {
+          await validateSegmentVideo(
+            candidate,
+            `Previous segment ${planned.index}`,
+            planned,
+          );
+          validPath = candidate;
+          break;
+        } catch {
+          input.throwIfCancelled();
+        }
       }
-      try {
-        await validateVideo(
-          oldSegment.outputPath,
-          `Completed segment ${planned.index}`,
-          audioSegmentFrameCount(planned) / 24,
-        );
-      } catch {
-        input.throwIfCancelled();
-        break;
-      }
+      if (validPath === null) break;
       input.throwIfCancelled();
+      validPaths[planned.index] = validPath;
       validPrefix += 1;
     }
     if (reuseSource === null || validPrefix > reuseSource.completed) {
-      reuseSource = { work: previousWork, metadata: previous, completed: validPrefix };
+      reuseSource = {
+        work: previousWork,
+        metadata: previous,
+        completed: validPrefix,
+        paths: validPaths,
+      };
     }
     if (validPrefix === input.plan.segmentCount) break;
   }
@@ -495,15 +573,16 @@ export async function runLongAudioGeneration(
     for (const planned of input.plan.segments.slice(0, reuseSource.completed)) {
       input.throwIfCancelled();
       const oldSegment = reuseSource.metadata.segments[planned.index];
-      if (!isMatchingCompletedSegment(oldSegment, planned)) {
+      const sourcePath = reuseSource.paths[planned.index];
+      if (!isMatchingReusableSegment(oldSegment, planned) || sourcePath === undefined) {
         throw new Error(`Retry source changed at segment ${planned.index}`);
       }
       const destination = segmentPath(planned.index);
-      await copy(oldSegment.outputPath, destination, constants.COPYFILE_EXCL);
-      await validateVideo(
+      await copy(sourcePath, destination, constants.COPYFILE_EXCL);
+      await validateSegmentVideo(
         destination,
         `Copied segment ${planned.index}`,
-        audioSegmentFrameCount(planned) / 24,
+        planned,
       );
       input.throwIfCancelled();
       metadata.segments[planned.index] = {
@@ -579,20 +658,21 @@ export async function runLongAudioGeneration(
       const files = await input.comfy.history(submitted.prompt_id);
       input.throwIfCancelled();
       const outputPath = input.resolveOutputPath(input.selectOutput(files));
-      await validateVideo(
+      segment.outputPath = outputPath;
+      await validateSegmentVideo(
         outputPath,
         `Segment ${index} output`,
-        audioSegmentFrameCount(planned) / 24,
+        planned,
       );
       input.throwIfCancelled();
       const destination = segmentPath(index);
       if (resolve(outputPath) !== resolve(destination)) {
         await copy(outputPath, destination, constants.COPYFILE_EXCL);
       }
-      await validateVideo(
+      await validateSegmentVideo(
         destination,
         `Segment ${index} output`,
-        audioSegmentFrameCount(planned) / 24,
+        planned,
       );
       input.throwIfCancelled();
       segment.status = 'done';
@@ -625,10 +705,10 @@ export async function runLongAudioGeneration(
     for (const [index, path] of segmentPaths.entries()) {
       input.throwIfCancelled();
       const planned = input.plan.segments[index];
-      await validateVideo(
+      await validateSegmentVideo(
         path,
         `Segment ${index}`,
-        audioSegmentFrameCount(planned) / 24,
+        planned,
       );
       input.throwIfCancelled();
     }

@@ -1,5 +1,8 @@
 export const LONG_AUDIO_SEGMENT_MS = 12_000;
 export const LONG_AUDIO_FINAL_TAIL_MS = 2_000;
+// The 36-second GPU acceptance produced a fully decodable 345-frame final
+// segment for a 342-frame target: H3/VAE may append these three tail frames.
+export const H3_DECODER_TAIL_PADDING_FRAMES = 3;
 
 export interface AudioSegmentPlan {
   index: number;

@@ -571,7 +571,7 @@ test('36-second audio generates three ordered segments and one playable 38-secon
     expect(existsSync(finished.outputPath!)).toBe(true);
     expect(await readdir(join(dataDirectory, 'uploads'))).toEqual([]);
 
-    for (const [index, expectedFrames] of [294, 294, 342].entries()) {
+    for (const [index, expectedFrames] of [294, 294, 345].entries()) {
       const segmentPath =
         finished.metadata?.longAudio?.segments[index].outputPath;
       expect(typeof segmentPath).toBe('string');
