@@ -915,10 +915,12 @@ test.describe('SMO.H3 Studio portable package', () => {
     const dialog = page!.getByRole('dialog', { name: '更新内容' });
     await expect(dialog).toBeVisible();
     await expect(dialog).toContainText(`版本 ${version}`);
-    await expect(dialog).toContainText('重复打开只唤醒现有托盘程序');
-    await expect(dialog).toContainText('语音与图像组件支持本地校验恢复，无需重复下载');
-    await expect(dialog).toContainText('环境就绪后自动恢复图像组件');
+    await expect(dialog).toContainText('任意时长音频自动分段生成');
+    await expect(dialog).toContainText('支持断点续作');
+    await expect(dialog).toContainText('统一音轨');
+    await expect(dialog).toContainText('2 秒定格');
     await expect(dialog).not.toContainText('优化了稳定性与使用体验');
+    await expect(dialog).not.toContainText('重复打开只唤醒现有托盘程序');
     await expect(dialog).not.toContainText('制作台支持自适应双栏');
 
     await dialog.getByRole('button', { name: '开始使用' }).click();

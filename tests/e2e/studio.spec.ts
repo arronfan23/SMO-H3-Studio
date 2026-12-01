@@ -1115,8 +1115,12 @@ test.describe('SMO.H3 Studio end-to-end', () => {
     });
     expect(version).toBe(packageManifest.version);
     await expect(dialog).toContainText(`版本 ${version}`);
-    await expect(dialog).toContainText('重复打开只唤醒现有托盘程序');
+    await expect(dialog).toContainText('任意时长音频自动分段生成');
+    await expect(dialog).toContainText('支持断点续作');
+    await expect(dialog).toContainText('统一音轨');
+    await expect(dialog).toContainText('2 秒定格');
     await expect(dialog).not.toContainText('优化了稳定性与使用体验');
+    await expect(dialog).not.toContainText('重复打开只唤醒现有托盘程序');
     await dialog.getByRole('button', { name: '开始使用' }).click();
     await expect(dialog).toHaveCount(0);
 

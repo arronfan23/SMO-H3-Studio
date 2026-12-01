@@ -3,6 +3,12 @@ import { useEffect, useState } from 'react';
 export const SEEN_VERSION_STORAGE_KEY = 'smo-h3-studio:seen-version';
 
 const RELEASE_NOTES: Record<string, string[]> = {
+  '0.6.5': [
+    '任意时长音频自动分段生成，一次点击即可完成长视频。',
+    '支持断点续作，已完成的有效分段可以直接复用。',
+    '分段结果自动合成并统一音轨，最终只保留一份原始音轨。',
+    '旁白结束后保留 2 秒定格，让作品收尾更从容。',
+  ],
   '0.6.4': [
     '重复打开只唤醒现有托盘程序，不再启动第二个应用实例。',
     '语音与图像组件支持本地校验恢复，无需重复下载。',
