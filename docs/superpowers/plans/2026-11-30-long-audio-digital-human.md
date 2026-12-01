@@ -180,11 +180,11 @@ git commit -m "Show long audio progress and manage segment assets"
 
 **文件：** `tests/e2e/long-audio.spec.ts`、`src/renderer/ReleaseNotesDialog.tsx`、`tests/unit/release-notes-dialog.test.tsx`、`tests/e2e/studio.spec.ts`、`tests/e2e/package.spec.ts`、`package.json`、`package-lock.json`
 
-- [ ] **步骤 1：新增 36 秒完整模拟链路**
+- [x] **步骤 1：新增 36 秒完整模拟链路**
 
 使用真实 FFmpeg 生成 36 秒测试音频，模拟三个 ComfyUI 分段输出。提交一次音频数字人任务，断言只创建一个作品、提交三个有序 prompt、展示真实分段进度，最终视频约 38 秒且只含一份原始音轨。增加 400 秒纯计划断言，验证 34 段且无总时长截断。
 
-- [ ] **步骤 2：加入 0.6.5 发行说明并运行完整验证**
+- [x] **步骤 2：加入 0.6.5 发行说明并运行完整验证**
 
 发行说明覆盖任意时长自动分段、断点续作、统一音轨和 2 秒定格。普通 E2E 与 package 测试继续读取 package.json 当前版本，并断言 0.6.5 专属内容。
 
@@ -194,7 +194,7 @@ git commit -m "Show long audio progress and manage segment assets"
 
 运行：`npm run test:e2e -- tests/e2e/studio.spec.ts tests/e2e/long-audio.spec.ts`
 
-- [ ] **步骤 3：构建 0.6.5 并验证安装包**
+- [x] **步骤 3：构建 0.6.5 并验证安装包**
 
 运行：`npm version 0.6.5 --no-git-tag-version`
 
