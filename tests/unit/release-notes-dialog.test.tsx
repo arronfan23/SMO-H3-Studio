@@ -1,0 +1,102 @@
+import { cleanup, render, screen } from '@testing-library/react';
+import '@testing-library/jest-dom/vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
+import { ReleaseNotesDialog } from '../../src/renderer/ReleaseNotesDialog';
+import type { SmoApi } from '../../src/shared/ipc';
+
+const NOTES_0_6_5 = [
+  '任意时长音频自动分段生成，一次点击即可完成长视频。',
+  '支持断点续作，已完成的有效分段可以直接复用。',
+  '分段结果自动合成并统一音轨，最终只保留一份原始音轨。',
+  '旁白结束后保留 2 秒定格，让作品收尾更从容。',
+];
+
+const NOTES_0_6_4 = [
+  '重复打开只唤醒现有托盘程序，不再启动第二个应用实例。',
+  '语音与图像组件支持本地校验恢复，无需重复下载。',
+  '环境就绪后自动恢复图像组件，可直接继续使用。',
+];
+
+const NOTES_0_6_3 = [
+  '制作台支持自适应双栏，宽屏并排、窄屏自动堆叠。',
+  '图片与视频在输出区完整缩放，保持原始比例。',
+  '参考音合成与声音克隆合并为统一声音生成流程，情绪与语气为可选项。',
+  '音频数字人模特预览迁入编辑区，制作时可同步查看当前模特。',
+  '旧作品保持兼容，可继续查看和使用已有结果。',
+];
+
+function mockVersion(version: string): void {
+  window.smo = {
+    app: { getVersion: vi.fn(async () => version) },
+  } as unknown as SmoApi;
+}
+
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+  vi.restoreAllMocks();
+});
+
+describe('ReleaseNotesDialog', () => {
+  test('shows all 0.6.5 long-audio changes without falling back to generic or legacy notes', async () => {
+    mockVersion('0.6.5');
+    render(<ReleaseNotesDialog />);
+
+    const dialog = await screen.findByRole('dialog', { name: '更新内容' });
+    expect(dialog).toHaveTextContent('版本 0.6.5');
+    for (const note of NOTES_0_6_5) {
+      expect(dialog).toHaveTextContent(note);
+    }
+    expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
+    for (const note of [...NOTES_0_6_4, ...NOTES_0_6_3]) {
+      expect(dialog).not.toHaveTextContent(note);
+    }
+    expect(dialog).not.toHaveTextContent('三脚猫支持多轮工具调用');
+  });
+
+  test('shows all 0.6.4 changes without falling back to generic or legacy notes', async () => {
+    mockVersion('0.6.4');
+    render(<ReleaseNotesDialog />);
+
+    const dialog = await screen.findByRole('dialog', { name: '更新内容' });
+    expect(dialog).toHaveTextContent('版本 0.6.4');
+    for (const note of NOTES_0_6_4) {
+      expect(dialog).toHaveTextContent(note);
+    }
+    expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
+    for (const note of [...NOTES_0_6_3, ...NOTES_0_6_5]) {
+      expect(dialog).not.toHaveTextContent(note);
+    }
+    expect(dialog).not.toHaveTextContent('三脚猫支持多轮工具调用');
+  });
+
+  test('keeps the 0.6.3 notes separate from 0.6.4', async () => {
+    mockVersion('0.6.3');
+    render(<ReleaseNotesDialog />);
+
+    const dialog = await screen.findByRole('dialog', { name: '更新内容' });
+    expect(dialog).toHaveTextContent('版本 0.6.3');
+    for (const note of NOTES_0_6_3) {
+      expect(dialog).toHaveTextContent(note);
+    }
+    for (const note of [...NOTES_0_6_4, ...NOTES_0_6_5]) {
+      expect(dialog).not.toHaveTextContent(note);
+    }
+    expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
+    expect(dialog).not.toHaveTextContent('三脚猫支持多轮工具调用');
+  });
+
+  test('keeps the 0.6.0 legacy notes separate from later releases', async () => {
+    mockVersion('0.6.0');
+    render(<ReleaseNotesDialog />);
+
+    const dialog = await screen.findByRole('dialog', { name: '更新内容' });
+    expect(dialog).toHaveTextContent('版本 0.6.0');
+    expect(dialog).toHaveTextContent('三脚猫支持多轮工具调用');
+    expect(dialog).toHaveTextContent('新增版本更新内容提示');
+    for (const note of [...NOTES_0_6_3, ...NOTES_0_6_4, ...NOTES_0_6_5]) {
+      expect(dialog).not.toHaveTextContent(note);
+    }
+    expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
+  });
+});

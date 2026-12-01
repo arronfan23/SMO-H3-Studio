@@ -1,15 +1,56 @@
 export type VideoMode = 'text' | 'audio';
+export type WorkMode = VideoMode | 'speech' | 'image';
+export type AudioOutputFormat = 'wav' | 'mp3' | 'flac' | 'm4a';
+export type SpeechMode = 'custom' | 'clone';
 
-export interface GenerationRequest {
+export interface VideoGenerationRequest {
   mode: VideoMode;
-  avatarId: string;
+  avatarId: string | null;
   prompt: string;
   duration: number;
   seed: number;
+  steps: number;
+  referenceImagePaths?: string[];
   audioPath?: string;
   trimStart?: number;
-  subtitles?: boolean;
   retryOf?: string;
+}
+
+export interface SpeechGenerationRequest {
+  mode: 'speech';
+  speechMode: SpeechMode;
+  prompt: string;
+  language: string;
+  outputFormat: AudioOutputFormat;
+  speechRate?: number;
+  speaker?: string;
+  instruct?: string;
+  referenceAudioPath?: string;
+  referenceText?: string;
+  retryOf?: string;
+  /** Legacy video metadata reads can inspect this only as undefined. */
+  steps?: never;
+}
+
+export interface ImageGenerationRequest {
+  mode: 'image';
+  prompt: string;
+  width: number;
+  height: number;
+  seed: number;
+  steps: number;
+  referenceImagePaths?: string[];
+  retryOf?: string;
+}
+
+export type GenerationRequest =
+  | VideoGenerationRequest
+  | SpeechGenerationRequest
+  | ImageGenerationRequest;
+
+export interface SpeechCapabilities {
+  speakers: string[];
+  languages: string[];
 }
 
 export interface GenerationStartResult {
@@ -51,6 +92,62 @@ export interface WorkExecutionState {
   queuePosition?: number;
 }
 
+export interface LongAudioSegmentPlanMetadata {
+  index: number;
+  startMs: number;
+  durationMs: number;
+  tailMs: number;
+}
+
+export interface LongAudioPlanMetadata {
+  trimStartMs: number;
+  sourceDurationMs: number;
+  finalDurationMs: number;
+  segmentCount: number;
+  segments: LongAudioSegmentPlanMetadata[];
+}
+
+export type LongAudioSegmentStatus = 'pending' | 'running' | 'done' | 'failed';
+
+export interface LongAudioSegmentMetadata {
+  index: number;
+  /** Segment timing is persisted in milliseconds, matching the audio plan. */
+  start: number;
+  duration: number;
+  tail: number;
+  status: LongAudioSegmentStatus;
+  promptId: string | null;
+  outputPath: string | null;
+  error: string | null;
+}
+
+export type LongAudioPhase =
+  | 'local-queued'
+  | 'uploading'
+  | 'backend-queued'
+  | 'executing'
+  | 'sampling'
+  | 'segment-finalizing'
+  | 'assembling'
+  | 'done'
+  | 'failed';
+
+export interface LongAudioAssemblyMetadata {
+  status: 'pending' | 'running' | 'done' | 'failed';
+  outputPath: string | null;
+  error: string | null;
+}
+
+export interface LongAudioWorkMetadata {
+  version: 1;
+  planHash: string;
+  plan: LongAudioPlanMetadata;
+  segments: LongAudioSegmentMetadata[];
+  currentSegment: number | null;
+  phase: LongAudioPhase;
+  assembly: LongAudioAssemblyMetadata;
+}
+
 export interface WorkMetadata {
   [key: string]: unknown;
   /** Sanitized request snapshot kept for retry; written when the work is queued. */
@@ -63,25 +160,37 @@ export interface WorkMetadata {
   progress?: WorkProgress;
   /** Latest execution stage snapshot for the work. */
   execution?: WorkExecutionState;
+  /** Segment and assembly state for audio works longer than twelve seconds. */
+  longAudio?: LongAudioWorkMetadata;
 }
 
 export interface Work {
   id: string;
-  avatarId: string;
-  mode: VideoMode;
+  avatarId: string | null;
+  mode: WorkMode;
   outputPath: string | null;
   status: WorkStatus;
   createdAt: string;
+  /** Optional user-given title; the UI falls back to the avatar name when null. */
+  title: string | null;
+  /** ISO timestamp recorded when the generation finished; null for older records. */
+  completedAt: string | null;
   promptId: string | null;
   metadata: WorkMetadata | null;
   error: string | null;
 }
 
-export type NewWork = Omit<Work, 'createdAt' | 'promptId' | 'metadata' | 'error'> &
-  Partial<Pick<Work, 'promptId' | 'metadata' | 'error'>>;
+export type NewWork = Omit<
+  Work,
+  'createdAt' | 'title' | 'completedAt' | 'promptId' | 'metadata' | 'error'
+> &
+  Partial<Pick<Work, 'title' | 'completedAt' | 'promptId' | 'metadata' | 'error'>>;
 
 export type WorkUpdate = Partial<
-  Pick<Work, 'status' | 'outputPath' | 'promptId' | 'error' | 'metadata'>
+  Pick<
+    Work,
+    'status' | 'outputPath' | 'title' | 'completedAt' | 'promptId' | 'error' | 'metadata'
+  >
 >;
 
 export interface LlmProfile {

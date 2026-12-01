@@ -1,5 +1,5 @@
-import type { WorkExecutionState, WorkProgress, WorkStage, WorkStatus } from '../shared/types';
-import { formatElapsedDuration } from './ui';
+import type { LongAudioPhase, WorkProgress, WorkStage, WorkStatus } from '../shared/types';
+import { formatElapsedDuration, type WorkExecutionView } from './ui';
 
 const INDETERMINATE_TEXT: Record<WorkStatus, string> = {
   pending: '准备中…',
@@ -18,11 +18,23 @@ export const STAGE_TEXT: Record<WorkStage, string> = {
   finalizing: '正在读取输出并收尾',
 };
 
+const LONG_AUDIO_STAGE_TEXT: Record<LongAudioPhase, string> = {
+  'local-queued': '本地排队中',
+  uploading: '正在上传素材',
+  'backend-queued': '等待 ComfyUI',
+  executing: '正在加载模型并执行节点',
+  sampling: '正在采样生成',
+  'segment-finalizing': '正在分段收尾',
+  assembling: '正在合成最终视频',
+  done: '已完成',
+  failed: '生成失败',
+};
+
 const STALE_THRESHOLD_MS = 15 * 60 * 1000;
 
 /**
- * Shared progress bar for queued and running works. Real ComfyUI frame
- * progress renders as value/max percent; works without frame data render an
+ * Shared progress bar for queued and running works. Real ComfyUI frame or
+ * aggregate segment progress renders as value/max percent; works without it render an
  * indeterminate bar with an explicit Chinese status text so state never
  * relies on color alone. When the work carries a real execution stage
  * snapshot, the stage, queue position and elapsed time render as text;
@@ -42,23 +54,40 @@ export function WorkProgressBar({
   /** Accessible name; defaults to a generic label when the work id is unknown. */
   label?: string;
   /** Validated execution stage snapshot; pass null for works without one. */
-  execution?: WorkExecutionState | null;
+  execution?: WorkExecutionView | null;
   /** Work creation timestamp; drives the elapsed-time text for active works. */
   createdAt?: string;
   /** Clock override for deterministic rendering; defaults to Date.now(). */
   now?: number;
 }) {
   const nowMs = now ?? Date.now();
+  const active = status === 'pending' || status === 'running';
+  const longAudio = active ? execution?.longAudio : undefined;
+  const canUsePersistedProgress =
+    execution?.longAudio === undefined ||
+    (active && execution.longAudio.phase === 'sampling');
   const ratio =
-    progress !== null && progress !== undefined && progress.max > 0
+    canUsePersistedProgress &&
+    progress !== null &&
+    progress !== undefined &&
+    progress.max > 0
       ? Math.min(1, Math.max(0, progress.value / progress.max))
       : null;
-  const percent = ratio === null ? null : Math.round(ratio * 100);
+  const rawPercent = ratio === null ? null : Math.round(ratio * 100);
+  const percent =
+    rawPercent !== null && longAudio?.phase === 'sampling'
+      ? Math.min(99, rawPercent)
+      : rawPercent;
 
-  const active = status === 'pending' || status === 'running';
   const stageText = active && execution !== null && execution !== undefined
-    ? STAGE_TEXT[execution.stage]
+    ? execution.longAudio !== undefined
+      ? LONG_AUDIO_STAGE_TEXT[execution.longAudio.phase]
+      : STAGE_TEXT[execution.stage]
     : null;
+  const segmentText =
+    longAudio?.currentSegment !== null && longAudio?.currentSegment !== undefined
+      ? `第${longAudio.currentSegment + 1}/${longAudio.segmentCount}段`
+      : null;
 
   let valueNow: number | null;
   let text: string;
@@ -87,6 +116,9 @@ export function WorkProgressBar({
   const indeterminate = valueNow === null && status !== 'failed';
 
   const detailItems: string[] = [];
+  if (segmentText !== null) {
+    detailItems.push(segmentText);
+  }
   if (stageText !== null && percent !== null) {
     detailItems.push(stageText);
   }
