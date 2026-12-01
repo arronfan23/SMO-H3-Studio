@@ -28,6 +28,7 @@ const FFMPEG_PATH =
 const FFPROBE_PATH =
   process.env.SMO_FFPROBE_PATH ??
   FFMPEG_PATH.replace(/ffmpeg\.exe$/i, 'ffprobe.exe');
+const SAMPLE_RATE = 48_000;
 
 type WorkflowGraph = Record<
   string,
@@ -46,6 +47,105 @@ interface FfprobeStream {
 interface FfprobeInfo {
   streams: FfprobeStream[];
   format: { duration?: string };
+}
+
+async function decodePcm(filePath: string): Promise<Int16Array> {
+  const { stdout } = await execFileAsync(
+    FFMPEG_PATH,
+    [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-i',
+      filePath,
+      '-map',
+      '0:a:0',
+      '-ac',
+      '1',
+      '-ar',
+      String(SAMPLE_RATE),
+      '-f',
+      's16le',
+      'pipe:1',
+    ],
+    {
+      encoding: 'buffer',
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: 30_000,
+      windowsHide: true,
+    },
+  );
+  const bytes = stdout as unknown as Buffer;
+  expect(bytes.byteLength % 2).toBe(0);
+  return new Int16Array(
+    bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+  );
+}
+
+function correlation(
+  reference: Int16Array,
+  referenceStart: number,
+  candidate: Int16Array,
+  candidateStart: number,
+  length: number,
+): number {
+  let dot = 0;
+  let referenceEnergy = 0;
+  let candidateEnergy = 0;
+  for (let index = 0; index < length; index += 1) {
+    const referenceSample = reference[referenceStart + index];
+    const candidateSample = candidate[candidateStart + index];
+    dot += referenceSample * candidateSample;
+    referenceEnergy += referenceSample * referenceSample;
+    candidateEnergy += candidateSample * candidateSample;
+  }
+  const scale = Math.sqrt(referenceEnergy * candidateEnergy);
+  return scale === 0 ? 0 : dot / scale;
+}
+
+function rms(samples: Int16Array): number {
+  let energy = 0;
+  for (const sample of samples) {
+    energy += sample * sample;
+  }
+  return Math.sqrt(energy / samples.length);
+}
+
+function findAudioAlignment(
+  reference: Int16Array,
+  referenceStart: number,
+  candidate: Int16Array,
+  candidateStart: number,
+): { lag: number; correlation: number } {
+  const windowLength = 4_096;
+  const windowCount = 3;
+  let bestLag = 0;
+  let bestCorrelation = Number.NEGATIVE_INFINITY;
+  const scan = (minimumLag: number, maximumLag: number, step: number): void => {
+    for (let lag = minimumLag; lag <= maximumLag; lag += step) {
+      let value = 0;
+      for (let window = 0; window < windowCount; window += 1) {
+        const offset = window * SAMPLE_RATE;
+        value +=
+          correlation(
+            reference,
+            referenceStart + offset,
+            candidate,
+            candidateStart + lag + offset,
+            windowLength,
+          ) / windowCount;
+      }
+      if (value > bestCorrelation) {
+        bestLag = lag;
+        bestCorrelation = value;
+      }
+    }
+  };
+
+  scan(-2_048, 2_048, 4);
+  const coarseLag = bestLag;
+  scan(coarseLag - 3, coarseLag + 3, 1);
+  return { lag: bestLag, correlation: bestCorrelation };
 }
 
 async function createTestMedia(directory: string): Promise<{
@@ -498,6 +598,53 @@ test('36-second audio generates three ordered segments and one playable 38-secon
       expect(Number(duration)).toBeCloseTo(38, 1);
     }
 
+    const [reference, decoded] = await Promise.all([
+      decodePcm(media.audioPath),
+      decodePcm(finished.outputPath!),
+    ]);
+    const sourceSamples = 36 * SAMPLE_RATE;
+    const tailSamples = 2 * SAMPLE_RATE;
+    const alignment = findAudioAlignment(
+      reference,
+      SAMPLE_RATE,
+      decoded,
+      SAMPLE_RATE,
+    );
+    expect(alignment.correlation).toBeGreaterThan(0.98);
+    expect(Math.abs(alignment.lag)).toBeLessThanOrEqual(1_024);
+    const tailStart = sourceSamples + alignment.lag;
+    expect(decoded.length).toBeGreaterThanOrEqual(tailStart + tailSamples);
+
+    const skippedReferenceSamples = Math.max(0, -alignment.lag);
+    const skippedDecodedSamples = Math.max(0, alignment.lag);
+    const comparedSamples = sourceSamples - Math.abs(alignment.lag);
+    const activeCorrelation = correlation(
+      reference,
+      skippedReferenceSamples,
+      decoded,
+      skippedDecodedSamples,
+      comparedSamples,
+    );
+    expect(activeCorrelation).toBeGreaterThan(0.98);
+
+    const referenceRms = rms(
+      reference.subarray(
+        skippedReferenceSamples,
+        skippedReferenceSamples + comparedSamples,
+      ),
+    );
+    const decodedRms = rms(
+      decoded.subarray(
+        skippedDecodedSamples,
+        skippedDecodedSamples + comparedSamples,
+      ),
+    );
+    expect(decodedRms / referenceRms).toBeGreaterThan(0.8);
+    expect(decodedRms / referenceRms).toBeLessThan(1.2);
+
+    const tail = decoded.subarray(tailStart, tailStart + tailSamples);
+    expect(rms(tail) / 32_768).toBeLessThan(0.001);
+
     const inlinePreview = page.locator('video[aria-label="生成视频结果"]');
     await expect(inlinePreview).toBeVisible();
     await expect.poll(() =>
@@ -517,6 +664,9 @@ test('36-second audio generates three ordered segments and one playable 38-secon
     const workVideo = work.locator('video');
     await expect(workVideo).toBeVisible();
     await waitForVideoReadyByJobId(page, jobId);
+    await expect.poll(() =>
+      workVideo.evaluate((element) => (element as HTMLVideoElement).duration),
+    ).toBeCloseTo(38, 1);
     await workVideo.evaluate((element) => {
       const video = element as HTMLVideoElement;
       video.pause();
@@ -536,11 +686,22 @@ test('36-second audio generates three ordered segments and one playable 38-secon
       );
     }, jobId);
     const screenshotPath = testInfo.outputPath('long-audio-final.png');
-    await page.screenshot({ path: screenshotPath, fullPage: true });
+    await workVideo.screenshot({ path: screenshotPath });
     expect((await stat(screenshotPath)).size).toBeGreaterThan(1000);
-    const screenshotStats = await sharp(screenshotPath).stats();
-    expect(Math.max(...screenshotStats.channels.map((channel) => channel.stdev)))
-      .toBeGreaterThan(5);
+    const screenshot = sharp(screenshotPath);
+    const { width = 0, height = 0 } = await screenshot.metadata();
+    expect(width).toBeGreaterThan(0);
+    expect(height).toBeGreaterThan(0);
+    const videoContentStats = await screenshot
+      .extract({
+        left: Math.floor(width * 0.2),
+        top: Math.floor(height * 0.05),
+        width: Math.floor(width * 0.6),
+        height: Math.floor(height * 0.75),
+      })
+      .stats();
+    expect(Math.max(...videoContentStats.channels.map((channel) => channel.stdev)))
+      .toBeGreaterThan(20);
     await testInfo.attach('long-audio-final.png', {
       path: screenshotPath,
       contentType: 'image/png',
