@@ -204,7 +204,7 @@ git commit -m "Show long audio progress and manage segment assets"
 
 预期：双产物生成，全部 package 测试通过，计算 SHA-256 并写入 `release/SHA256SUMS-0.6.5.txt`。
 
-- [ ] **步骤 4：真实 36 秒 GPU 验收与发布**
+- [x] **步骤 4：真实 36 秒 GPU 验收与发布**
 
 在本机现有 ComfyUI 和数字模特环境执行一次 36 秒任务，确认自动完成 3 段并合成约 38 秒，记录每段耗时、最终 ffprobe 时长、流编码、文件大小和错误日志。真实 GPU 验收成功后才创建 GitHub Release。
 
