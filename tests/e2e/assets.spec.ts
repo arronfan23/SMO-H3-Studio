@@ -214,7 +214,7 @@ test.describe('media asset picker', () => {
     }
   });
 
-  test('keeps focus inside after a blank click and closes on document Escape', async () => {
+  test('traps Tab after blank clicks and closes on document Escape', async () => {
     await page!.locator('#media-asset-avatars-button').click();
     await page!.getByLabel('模特名称').fill('空白点击前的名称');
     await page!.getByRole('button', { name: '从素材库选择' }).click();
@@ -228,6 +228,22 @@ test.describe('media asset picker', () => {
     }));
     expect.soft(focus.inDialog).toBe(true);
     expect.soft(focus.isBody).toBe(false);
+    await page!.keyboard.press('Shift+Tab');
+    const cancel = dialog.getByRole('button', { name: '取消' });
+    await expect(cancel).toBeFocused();
+
+    await dialog.click({ position: { x: 4, y: 4 } });
+    await page!.keyboard.press('Tab');
+    const close = dialog.getByRole('button', { name: '关闭素材选择器' });
+    await expect(close).toBeFocused();
+
+    const underlyingSave = page!.getByRole('button', { name: '保存模特' });
+    await underlyingSave.focus();
+    await page!.keyboard.press('Tab');
+    await expect(close).toBeFocused();
+    await underlyingSave.focus();
+    await page!.keyboard.press('Shift+Tab');
+    await expect(cancel).toBeFocused();
     await page!.keyboard.press('Escape');
 
     await expect(dialog).toHaveCount(0);

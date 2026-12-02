@@ -3,7 +3,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import { Check, FileImage, Music, Search, Upload, X } from 'lucide-react';
 import type { MediaAsset, MediaAssetKind } from '../shared/types';
@@ -70,10 +69,10 @@ function restoreFocus(
   }
 }
 
-function keepTabInDialog(event: ReactKeyboardEvent<HTMLDivElement>): void {
+function keepTabInDialog(dialog: HTMLDivElement, event: KeyboardEvent): void {
   if (event.key !== 'Tab') return;
   const controls = Array.from(
-    event.currentTarget.querySelectorAll<HTMLElement>(
+    dialog.querySelectorAll<HTMLElement>(
       'input, button, audio[controls]',
     ),
   ).filter((control) => {
@@ -82,15 +81,23 @@ function keepTabInDialog(event: ReactKeyboardEvent<HTMLDivElement>): void {
   });
   if (controls.length === 0) {
     event.preventDefault();
+    event.stopPropagation();
     return;
   }
   const first = controls[0];
   const last = controls[controls.length - 1];
-  if (event.shiftKey && document.activeElement === first) {
+  const active = document.activeElement;
+  if (active === dialog || !dialog.contains(active)) {
     event.preventDefault();
+    event.stopPropagation();
+    (event.shiftKey ? last : first).focus();
+  } else if (event.shiftKey && active === first) {
+    event.preventDefault();
+    event.stopPropagation();
     last.focus();
-  } else if (!event.shiftKey && document.activeElement === last) {
+  } else if (!event.shiftKey && active === last) {
     event.preventDefault();
+    event.stopPropagation();
     first.focus();
   }
 }
@@ -149,6 +156,7 @@ export function MediaAssetPickerDialog({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
+  const dialogRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const onCloseRef = useRef(onClose);
   const returnFocusRef = useRef<HTMLElement | null>(null);
@@ -157,14 +165,17 @@ export function MediaAssetPickerDialog({
   onCloseRef.current = onClose;
 
   useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      event.stopPropagation();
-      onCloseRef.current();
+    const handleDialogKeyboard = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onCloseRef.current();
+      } else if (event.key === 'Tab' && dialogRef.current !== null) {
+        keepTabInDialog(dialogRef.current, event);
+      }
     };
-    document.addEventListener('keydown', closeOnEscape, true);
-    return () => document.removeEventListener('keydown', closeOnEscape, true);
+    document.addEventListener('keydown', handleDialogKeyboard, true);
+    return () => document.removeEventListener('keydown', handleDialogKeyboard, true);
   }, []);
 
   useEffect(() => {
@@ -241,6 +252,7 @@ export function MediaAssetPickerDialog({
 
   return (
     <div
+      ref={dialogRef}
       className="modal-overlay"
       role="dialog"
       aria-modal="true"
@@ -256,7 +268,6 @@ export function MediaAssetPickerDialog({
           event.currentTarget.focus();
         }
       }}
-      onKeyDown={keepTabInDialog}
     >
       <div className="modal-card media-asset-picker-modal">
         <header className="media-asset-picker-header">
