@@ -41,4 +41,35 @@ describe('MediaRegistry managed image authorization', () => {
     await registry.authorizeSelectedImage(source);
     await expect(registry.isSelectedImage(source)).resolves.toBe(true);
   });
+
+  test('managed asset roots authorize image/audio immediately and after recreation', async () => {
+    const imagesDirectory = join(directory, 'assets', 'images');
+    const audioDirectory = join(directory, 'assets', 'audio');
+    await mkdir(imagesDirectory, { recursive: true });
+    await mkdir(audioDirectory, { recursive: true });
+    const image = join(imagesDirectory, 'image.png');
+    const audio = join(audioDirectory, 'audio.mp3');
+    await writeFile(image, 'managed-image');
+    await writeFile(audio, 'managed-audio');
+    const options = {
+      avatarsDirectory: join(directory, 'avatars'),
+      outputDirectory,
+      assetsImagesDirectory: imagesDirectory,
+      assetsAudioDirectory: audioDirectory,
+    };
+    const first = new MediaRegistry(options);
+
+    await expect(first.isSelectedImage(image)).resolves.toBe(true);
+    await expect(first.isSelectedFile(audio)).resolves.toBe(true);
+    const imageUrl = await first.createMediaUrl(image);
+    const audioUrl = await first.createMediaUrl(audio);
+    expect(first.resolveMediaUrl(imageUrl)).toBe(image);
+    expect(first.resolveMediaUrl(audioUrl)).toBe(audio);
+
+    const restarted = new MediaRegistry(options);
+    await expect(restarted.isSelectedImage(image)).resolves.toBe(true);
+    await expect(restarted.isSelectedFile(audio)).resolves.toBe(true);
+    const restartedUrl = await restarted.createMediaUrl(image);
+    expect(restarted.resolveMediaUrl(restartedUrl)).toBe(image);
+  });
 });

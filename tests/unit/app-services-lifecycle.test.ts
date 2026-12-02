@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -67,6 +67,51 @@ afterEach(async () => {
 });
 
 describe('AppServices lifecycle', () => {
+  test('authorizes managed assets for media URLs immediately and after reopening', async () => {
+    const dataDirectory = await useDataDirectory();
+    const source = join(dataDirectory, 'source.png');
+    await writeFile(source, 'managed-image');
+    const first = await createAppServices({
+      dataDirectory,
+      fileDialog: {
+        showOpenDialog: async () => ({ canceled: false, filePaths: [source] }),
+      },
+    });
+    let assetPath!: string;
+    let immediateUrl!: string | Error;
+    try {
+      const selected = await first.files.selectImage();
+      const [imported] = await first.assets.importMediaAssets({
+        kind: 'image',
+        filePaths: [selected!],
+      });
+      expect(imported?.error).toBeNull();
+      const asset = imported!.asset!;
+      assetPath = asset.path;
+      immediateUrl = await first.files.mediaUrl(asset.path).catch(
+        (error: unknown) => error as Error,
+      );
+    } finally {
+      await first.close();
+    }
+
+    const second = await createAppServices({ dataDirectory });
+    let restartedUrl!: string | Error;
+    try {
+      const restored = second.assets.listMediaAssets();
+      expect(restored).toHaveLength(1);
+      expect(restored[0]?.path).toBe(assetPath);
+      restartedUrl = await second.files.mediaUrl(assetPath).catch(
+        (error: unknown) => error as Error,
+      );
+    } finally {
+      await second.close();
+    }
+
+    expect(immediateUrl).toMatch(/^smo-media:\/\/media\//);
+    expect(restartedUrl).toMatch(/^smo-media:\/\/media\//);
+  });
+
   test('startComfy delegates to the ComfyUI process manager', async () => {
     const dataDirectory = await useDataDirectory();
     const services = await createAppServices({ dataDirectory });

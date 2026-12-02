@@ -174,10 +174,10 @@ export interface MediaAssetServiceOptions {
   dataDirectory: string;
   store: Pick<
     Store,
-    | 'assertMediaAssetNotReferenced'
+    | 'beginMediaAssetDeletion'
+    | 'cancelMediaAssetDeletion'
+    | 'completeMediaAssetDeletion'
     | 'createMediaAsset'
-    | 'deleteMediaAsset'
-    | 'findMediaAsset'
     | 'listMediaAssets'
     | 'renameMediaAsset'
   >;
@@ -311,12 +311,24 @@ export class MediaAssetService {
   }
 
   async deleteMediaAsset(id: string): Promise<void> {
-    const asset = this.store.assertMediaAssetNotReferenced(id);
-    const managedFile = await this.validateManagedFile(asset);
-    if (managedFile !== null) {
-      await this.deleteFile(managedFile.path, managedFile.root);
+    const asset = this.store.beginMediaAssetDeletion(id);
+    try {
+      const managedFile = await this.validateManagedFile(asset);
+      if (managedFile !== null) {
+        await this.removeManagedFile(managedFile.path, managedFile.root);
+      }
+      this.store.completeMediaAssetDeletion(id);
+    } catch (error) {
+      try {
+        this.store.cancelMediaAssetDeletion(id);
+      } catch (cancelError) {
+        throw new AggregateError(
+          [error, cancelError],
+          `${errorMessage(error)}; clearing the media deletion marker also failed`,
+        );
+      }
+      throw error;
     }
-    this.store.deleteMediaAsset(id);
   }
 
   private async openAuthorizedSource(
@@ -406,7 +418,7 @@ export class MediaAssetService {
         .listMediaAssets(kind)
         .find((asset) => asset.sha256 === sha256);
       if (duplicate !== undefined) {
-        await rm(temporary, { force: true });
+        await this.removeManagedFile(temporary, managedRoot);
         return { asset: duplicate, duplicate: true };
       }
 
@@ -443,7 +455,7 @@ export class MediaAssetService {
             .listMediaAssets(kind)
             .find((candidate) => candidate.sha256 === sha256);
           if (racedDuplicate !== undefined) {
-            await rm(destination, { force: true });
+            await this.removeManagedFile(destination, managedRoot);
             destinationCreated = false;
             return { asset: racedDuplicate, duplicate: true };
           }
@@ -452,8 +464,10 @@ export class MediaAssetService {
       }
     } catch (error) {
       const cleanupResults = await Promise.allSettled([
-        rm(temporary, { force: true }),
-        ...(destinationCreated ? [rm(destination, { force: true })] : []),
+        this.removeManagedFile(temporary, managedRoot),
+        ...(destinationCreated
+          ? [this.removeManagedFile(destination, managedRoot)]
+          : []),
       ]);
       const cleanupErrors = cleanupResults
         .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
@@ -502,6 +516,26 @@ export class MediaAssetService {
     await assertRealDirectory(managedRoot);
     const realRoot = await realpath(managedRoot);
     const candidate = join(realRoot, fileName);
+    return this.validateRegularManagedFile(candidate, realRoot);
+  }
+
+  private async removeManagedFile(filePath: string, managedRoot: string): Promise<void> {
+    const managedFile = await this.validateRegularManagedFile(filePath, managedRoot);
+    if (managedFile !== null) {
+      await this.deleteFile(managedFile.path, managedFile.root);
+    }
+  }
+
+  private async validateRegularManagedFile(
+    filePath: string,
+    managedRoot: string,
+  ): Promise<{ path: string; root: string } | null> {
+    await assertRealDirectory(managedRoot);
+    const realRoot = await realpath(managedRoot);
+    const candidate = resolve(filePath);
+    if (!samePath(candidate, join(realRoot, basename(candidate)))) {
+      throw new Error('Managed media cleanup must address a direct child of the real root');
+    }
     assertInside(realRoot, candidate);
     const stats = await lstat(candidate).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return null;

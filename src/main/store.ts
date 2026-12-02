@@ -105,11 +105,20 @@ function createMediaAssetsTable(db: DatabaseSync): void {
       sha256 TEXT NOT NULL,
       createdAt TEXT NOT NULL,
       updatedAt TEXT NOT NULL,
+      deletePending INTEGER NOT NULL DEFAULT 0 CHECK (deletePending IN (0, 1)),
       UNIQUE (kind, sha256)
     );
     CREATE INDEX IF NOT EXISTS media_assets_kind_created
       ON media_assets (kind, createdAt DESC);
   `);
+  const columns = db.prepare('PRAGMA table_info(media_assets)').all();
+  if (!columns.some((column) => column.name === 'deletePending')) {
+    db.exec(`
+      ALTER TABLE media_assets
+      ADD COLUMN deletePending INTEGER NOT NULL DEFAULT 0
+      CHECK (deletePending IN (0, 1));
+    `);
+  }
 }
 
 function validateMediaAssetName(value: string, label: string, maximum: number): string {
@@ -265,6 +274,7 @@ export class Store {
     if (input.photoPath.trim().length === 0) {
       throw new Error('Avatar photo path must not be empty');
     }
+    this.assertPathNotPendingDeletion(input.photoPath);
 
     const avatar: Avatar = {
       ...input,
@@ -434,10 +444,73 @@ export class Store {
   }
 
   deleteMediaAsset(id: string): MediaAsset {
-    const asset = this.assertMediaAssetNotReferenced(id);
-    const result = this.db.prepare('DELETE FROM media_assets WHERE id = ?').run(id);
-    if (result.changes !== 1) {
+    const asset = this.beginMediaAssetDeletion(id);
+    try {
+      return this.completeMediaAssetDeletion(id);
+    } catch (error) {
+      this.cancelMediaAssetDeletion(id);
+      throw error;
+    }
+  }
+
+  beginMediaAssetDeletion(id: string): MediaAsset {
+    let transactionOpen = false;
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      transactionOpen = true;
+      const asset = this.assertMediaAssetNotReferenced(id);
+      const result = this.db
+        .prepare(
+          'UPDATE media_assets SET deletePending = 1 WHERE id = ? AND deletePending = 0',
+        )
+        .run(id);
+      if (result.changes !== 1) {
+        throw new Error(`Media asset deletion is already pending: ${id}`);
+      }
+      this.db.exec('COMMIT');
+      transactionOpen = false;
+      return asset;
+    } catch (error) {
+      if (transactionOpen) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch (rollbackError) {
+          throw new AggregateError(
+            [error, rollbackError],
+            'Media asset deletion marking and rollback failed',
+          );
+        }
+      }
+      throw error;
+    }
+  }
+
+  cancelMediaAssetDeletion(id: string): MediaAsset {
+    const asset = this.findMediaAsset(id);
+    if (asset === null) {
       throw new Error(`Media asset not found: ${id}`);
+    }
+    const result = this.db
+      .prepare(
+        'UPDATE media_assets SET deletePending = 0 WHERE id = ? AND deletePending = 1',
+      )
+      .run(id);
+    if (result.changes !== 1) {
+      throw new Error(`Media asset deletion is not pending: ${id}`);
+    }
+    return asset;
+  }
+
+  completeMediaAssetDeletion(id: string): MediaAsset {
+    const asset = this.findMediaAsset(id);
+    if (asset === null) {
+      throw new Error(`Media asset not found: ${id}`);
+    }
+    const result = this.db
+      .prepare('DELETE FROM media_assets WHERE id = ? AND deletePending = 1')
+      .run(id);
+    if (result.changes !== 1) {
+      throw new Error(`Media asset deletion is not pending: ${id}`);
     }
     return asset;
   }
@@ -510,6 +583,7 @@ export class Store {
     if (!WORK_MODES.has(input.mode)) {
       throw new Error(`Invalid video mode: ${String(input.mode)}`);
     }
+    this.assertWorkNotPendingDeletion(input.outputPath, input.metadata?.request);
 
     const work: Work = {
       ...input,
@@ -578,6 +652,14 @@ export class Store {
     if (entries.length === 0) {
       return work;
     }
+    if (update.outputPath !== undefined || update.metadata !== undefined) {
+      this.assertWorkNotPendingDeletion(
+        update.outputPath === undefined ? work.outputPath : update.outputPath,
+        update.metadata === undefined
+          ? work.metadata?.request
+          : update.metadata?.request,
+      );
+    }
 
     const values = entries.map(([field, value]) =>
       field === 'metadata'
@@ -624,6 +706,45 @@ export class Store {
 
   close(): void {
     this.db.close();
+  }
+
+  private assertPathNotPendingDeletion(path: string): void {
+    const pending = this.db
+      .prepare(
+        `SELECT ${MEDIA_ASSET_COLUMNS} FROM media_assets
+         WHERE deletePending = 1`,
+      )
+      .all()
+      .map((row) => toMediaAsset(row))
+      .find((asset) => sameFilePath(asset.path, path));
+    if (pending !== undefined) {
+      throw new Error(
+        `Media asset is pending deletion and cannot be referenced: ${pending.id}`,
+      );
+    }
+  }
+
+  private assertWorkNotPendingDeletion(
+    outputPath: string | null,
+    request: unknown,
+  ): void {
+    const pendingAssets = this.db
+      .prepare(
+        `SELECT ${MEDIA_ASSET_COLUMNS} FROM media_assets
+         WHERE deletePending = 1`,
+      )
+      .all()
+      .map((row) => toMediaAsset(row));
+    for (const asset of pendingAssets) {
+      if (
+        (outputPath !== null && sameFilePath(outputPath, asset.path)) ||
+        requestReferencesPath(request, asset.path)
+      ) {
+        throw new Error(
+          `Media asset is pending deletion and cannot be referenced: ${asset.id}`,
+        );
+      }
+    }
   }
 
   private findAvatar(id: string): Avatar | null {

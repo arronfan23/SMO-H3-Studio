@@ -2,6 +2,13 @@
 
 import { createHash } from 'node:crypto';
 import {
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import {
   mkdir,
   mkdtemp,
   readdir,
@@ -12,7 +19,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { MediaAssetService } from '../../src/main/media-assets';
 import { MediaRegistry } from '../../src/main/media';
@@ -41,6 +48,8 @@ async function createHarness(options: HarnessOptions = {}) {
   const mediaRegistry = new MediaRegistry({
     avatarsDirectory: join(directory, 'avatars'),
     outputDirectory: join(directory, 'output'),
+    assetsImagesDirectory: join(directory, 'assets', 'images'),
+    assetsAudioDirectory: join(directory, 'assets', 'audio'),
   });
   const service = new MediaAssetService({
     dataDirectory: directory,
@@ -79,16 +88,19 @@ function restartService(harness: {
   databasePath: string;
   directory: string;
   store: Store;
-}): { service: MediaAssetService; store: Store } {
+}): { service: MediaAssetService; store: Store; mediaRegistry: MediaRegistry } {
   harness.store.close();
   const store = new Store(harness.databasePath);
   stores.push(store);
   const mediaRegistry = new MediaRegistry({
     avatarsDirectory: join(harness.directory, 'avatars'),
     outputDirectory: join(harness.directory, 'output'),
+    assetsImagesDirectory: join(harness.directory, 'assets', 'images'),
+    assetsAudioDirectory: join(harness.directory, 'assets', 'audio'),
   });
   return {
     store,
+    mediaRegistry,
     service: new MediaAssetService({
       dataDirectory: harness.directory,
       store,
@@ -331,6 +343,28 @@ describe('managed media import', () => {
     );
   });
 
+  test('authorizes a managed import for selection checks and media URLs immediately', async () => {
+    const harness = await createHarness();
+    const { asset } = await importImage(harness);
+
+    await expect(harness.mediaRegistry.isSelectedFile(asset.path)).resolves.toBe(true);
+    await expect(harness.mediaRegistry.isSelectedImage(asset.path)).resolves.toBe(true);
+    const url = await harness.mediaRegistry.createMediaUrl(asset.path);
+    expect(harness.mediaRegistry.resolveMediaUrl(url)).toBe(asset.path);
+  });
+
+  test('authorizes a restored asset with a new MediaRegistry after restart', async () => {
+    const harness = await createHarness();
+    const { asset } = await importImage(harness);
+
+    const restarted = restartService(harness);
+
+    await expect(restarted.mediaRegistry.isSelectedFile(asset.path)).resolves.toBe(true);
+    await expect(restarted.mediaRegistry.isSelectedImage(asset.path)).resolves.toBe(true);
+    const url = await restarted.mediaRegistry.createMediaUrl(asset.path);
+    expect(restarted.mediaRegistry.resolveMediaUrl(url)).toBe(asset.path);
+  });
+
   test('rejects an otherwise valid file that MediaRegistry did not authorize', async () => {
     const harness = await createHarness();
     const sourcePath = await harness.addSource('private.png', 'private', 'none');
@@ -410,6 +444,75 @@ describe('managed media import', () => {
     ).resolves.toEqual([]);
     expect(harness.store.listMediaAssets()).toEqual([]);
     await expect(readFile(sourcePath)).resolves.toEqual(Buffer.from('cleanup bytes'));
+  });
+
+  test('refuses duplicate cleanup through a junction without deleting outside bytes', async () => {
+    const harness = await createHarness();
+    const first = await importImage(harness, 'first.png', 'duplicate bytes');
+    const secondPath = await harness.addSource('second.png', 'duplicate bytes');
+    const imagesDirectory = join(harness.directory, 'assets', 'images');
+    const movedDirectory = join(harness.directory, 'assets', 'images-moved');
+    const outsideDirectory = join(harness.directory, 'outside-duplicate');
+    const listMediaAssets = harness.store.listMediaAssets.bind(harness.store);
+    let outsideFile = '';
+    let swapped = false;
+    vi.spyOn(harness.store, 'listMediaAssets').mockImplementation((kind) => {
+      const assets = listMediaAssets(kind);
+      if (!swapped && assets.some((asset) => asset.id === first.asset.id)) {
+        swapped = true;
+        renameSync(imagesDirectory, movedDirectory);
+        const temporaryName = readdirSync(movedDirectory).find(
+          (name) => name.startsWith('.') && name.endsWith('.tmp'),
+        );
+        expect(temporaryName).toBeDefined();
+        mkdirSync(outsideDirectory, { recursive: true });
+        outsideFile = join(outsideDirectory, temporaryName!);
+        writeFileSync(outsideFile, 'outside duplicate bytes');
+        symlinkSync(outsideDirectory, imagesDirectory, 'junction');
+      }
+      return assets;
+    });
+
+    const outcome = await harness.service
+      .importMediaAsset('image', secondPath)
+      .catch((error: unknown) => error);
+
+    await expect(readFile(outsideFile)).resolves.toEqual(
+      Buffer.from('outside duplicate bytes'),
+    );
+    expect(outcome).toBeInstanceOf(Error);
+    expect(String(outcome)).toMatch(/link|junction|managed|cleanup/i);
+    await expect(readFile(secondPath)).resolves.toEqual(
+      Buffer.from('duplicate bytes'),
+    );
+  });
+
+  test('refuses failure cleanup through a junction without deleting outside bytes', async () => {
+    const harness = await createHarness();
+    const sourcePath = await harness.addSource('failure-junction.png', 'managed bytes');
+    const imagesDirectory = join(harness.directory, 'assets', 'images');
+    const movedDirectory = join(harness.directory, 'assets', 'images-moved');
+    const outsideDirectory = join(harness.directory, 'outside-failure');
+    let outsideFile = '';
+    vi.spyOn(harness.store, 'createMediaAsset').mockImplementation((input) => {
+      renameSync(imagesDirectory, movedDirectory);
+      mkdirSync(outsideDirectory, { recursive: true });
+      outsideFile = join(outsideDirectory, basename(input.path));
+      writeFileSync(outsideFile, 'outside failure bytes');
+      symlinkSync(outsideDirectory, imagesDirectory, 'junction');
+      throw new Error('forced database failure with junction');
+    });
+
+    const outcome = await harness.service
+      .importMediaAsset('image', sourcePath)
+      .catch((error: unknown) => error);
+
+    await expect(readFile(outsideFile)).resolves.toEqual(
+      Buffer.from('outside failure bytes'),
+    );
+    expect(outcome).toBeInstanceOf(Error);
+    expect(String(outcome)).toMatch(/link|junction|managed|cleanup/i);
+    await expect(readFile(sourcePath)).resolves.toEqual(Buffer.from('managed bytes'));
   });
 });
 
@@ -561,7 +664,47 @@ describe('managed media deletion', () => {
     await expect(readFile(asset.path)).resolves.toEqual(
       Buffer.from('real image bytes'),
     );
+    expect(() =>
+      harness.store.createAvatar({
+        name: 'Allowed after failed deletion',
+        photoPath: asset.path,
+      }),
+    ).not.toThrow();
   });
+
+  test.each(['avatar', 'work'] as const)(
+    'rejects an interleaved new %s reference while safe deletion waits',
+    async (referenceKind) => {
+      let referenceError: unknown = null;
+      const harness = await createHarness({
+        deleteFile: async (filePath) => {
+          try {
+            if (referenceKind === 'avatar') {
+              harness.store.createAvatar({
+                name: 'Interleaved avatar',
+                photoPath: asset.path,
+              });
+            } else {
+              addReferencingWork(harness.store, asset, 'pending', 'interleaved-work');
+            }
+          } catch (error) {
+            referenceError = error;
+          }
+          await rm(filePath);
+        },
+      });
+      const { asset } = await importImage(harness);
+
+      await expect(harness.service.deleteMediaAsset(asset.id)).resolves.toBeUndefined();
+
+      expect(referenceError).toBeInstanceOf(Error);
+      expect(String(referenceError)).toMatch(/pending.*delet|delet.*pending/i);
+      expect(harness.store.listAvatars()).toEqual([]);
+      expect(harness.store.getWork('interleaved-work')).toBeNull();
+      expect(harness.store.findMediaAsset(asset.id)).toBeNull();
+      await expect(readFile(asset.path)).rejects.toMatchObject({ code: 'ENOENT' });
+    },
+  );
 });
 
 describe('media import result contract', () => {

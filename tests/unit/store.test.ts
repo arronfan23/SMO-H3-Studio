@@ -322,6 +322,19 @@ describe('media asset library', () => {
     });
   });
 
+  test('marks, cancels, and completes a protected media asset deletion', () => {
+    withStore((store) => {
+      const asset = store.createMediaAsset(makeMediaAsset());
+
+      expect(store.beginMediaAssetDeletion(asset.id)).toEqual(asset);
+      expect(store.cancelMediaAssetDeletion(asset.id)).toEqual(asset);
+      expect(store.findMediaAsset(asset.id)).toEqual(asset);
+      expect(store.beginMediaAssetDeletion(asset.id)).toEqual(asset);
+      expect(store.completeMediaAssetDeletion(asset.id)).toEqual(asset);
+      expect(store.findMediaAsset(asset.id)).toBeNull();
+    });
+  });
+
   test('retains media assets after closing and reopening the database', () => {
     const databasePath = makeTemporaryDatabasePath();
     const asset = withStore(
@@ -658,6 +671,72 @@ describe('work rename', () => {
 });
 
 describe('schema initialization', () => {
+  test('adds deletePending to an existing media_assets table', () => {
+    const databasePath = makeTemporaryDatabasePath();
+    const database = new DatabaseSync(databasePath);
+    try {
+      database.exec(`
+        CREATE TABLE media_assets (
+          id TEXT PRIMARY KEY NOT NULL,
+          kind TEXT NOT NULL CHECK (kind IN ('image', 'audio')),
+          name TEXT NOT NULL,
+          originalName TEXT NOT NULL,
+          path TEXT NOT NULL UNIQUE,
+          extension TEXT NOT NULL,
+          sizeBytes INTEGER NOT NULL CHECK (sizeBytes >= 0),
+          sha256 TEXT NOT NULL,
+          createdAt TEXT NOT NULL,
+          updatedAt TEXT NOT NULL,
+          UNIQUE (kind, sha256)
+        );
+      `);
+      database
+        .prepare(
+          `INSERT INTO media_assets
+           (id, kind, name, originalName, path, extension, sizeBytes, sha256, createdAt, updatedAt)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'legacy-asset',
+          'image',
+          'Legacy',
+          'legacy.png',
+          join(tmpdir(), 'legacy-asset.png'),
+          '.png',
+          10,
+          'c'.repeat(64),
+          '2026-12-02T08:00:00.000Z',
+          '2026-12-02T08:00:00.000Z',
+        );
+    } finally {
+      database.close();
+    }
+
+    withStore((store) => {
+      expect(store.findMediaAsset('legacy-asset')).toMatchObject({
+        id: 'legacy-asset',
+        name: 'Legacy',
+      });
+    }, databasePath);
+
+    const migrated = new DatabaseSync(databasePath);
+    try {
+      expect(
+        migrated
+          .prepare('PRAGMA table_info(media_assets)')
+          .all()
+          .find((column) => column.name === 'deletePending'),
+      ).toMatchObject({ notnull: 1, dflt_value: '0' });
+      expect(
+        migrated
+          .prepare('SELECT deletePending FROM media_assets WHERE id = ?')
+          .get('legacy-asset'),
+      ).toEqual({ deletePending: 0 });
+    } finally {
+      migrated.close();
+    }
+  });
+
   test('adds media_assets to a legacy database without losing avatars or works', () => {
     const databasePath = makeTemporaryDatabasePath();
     createLegacyDatabase(databasePath);

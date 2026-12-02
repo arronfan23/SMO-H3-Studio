@@ -551,6 +551,8 @@ export async function createAppServices(
       avatarsDirectory: join(dataDirectory, 'avatars'),
       outputDirectory,
       recordingsDirectory,
+      assetsImagesDirectory: join(dataDirectory, 'assets', 'images'),
+      assetsAudioDirectory: join(dataDirectory, 'assets', 'audio'),
     });
     registerMediaProtocol(mediaRegistry, options.mediaProtocol ?? protocol);
 

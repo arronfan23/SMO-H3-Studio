@@ -23,6 +23,8 @@ export interface MediaRegistryOptions {
   avatarsDirectory: string;
   outputDirectory: string;
   recordingsDirectory?: string;
+  assetsImagesDirectory?: string;
+  assetsAudioDirectory?: string;
 }
 
 export type MediaProtocolRegistrar = Pick<Protocol, 'registerFileProtocol'>;
@@ -51,6 +53,8 @@ export class MediaRegistry {
       options.avatarsDirectory,
       options.outputDirectory,
       options.recordingsDirectory,
+      options.assetsImagesDirectory,
+      options.assetsAudioDirectory,
     ]
       .filter((path): path is string => path !== undefined)
       .map((path) => resolve(path));
