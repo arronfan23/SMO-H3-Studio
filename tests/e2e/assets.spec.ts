@@ -1,6 +1,6 @@
 import { test, expect, _electron as electron } from '@playwright/test';
 import type { ElectronApplication, Page } from '@playwright/test';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,7 +54,8 @@ async function expectPickerWithinViewport(page: Page): Promise<void> {
   const selectors = [
     '.media-asset-picker-modal',
     '.media-asset-picker-search input',
-    '.media-asset-picker-preview-image',
+    '.media-asset-picker-preview',
+    '.media-asset-picker-item-copy strong',
     '.media-asset-picker-select',
     '.media-asset-picker-header .button',
     '.media-asset-picker-actions .button',
@@ -73,32 +74,42 @@ async function expectPickerWithinViewport(page: Page): Promise<void> {
   }
 }
 
+async function writeWav(path: string): Promise<void> {
+  const sampleRate = 8_000;
+  const sampleCount = 8_000;
+  const dataSize = sampleCount * 2;
+  const wav = Buffer.alloc(44 + dataSize);
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(36 + dataSize, 4);
+  wav.write('WAVE', 8);
+  wav.write('fmt ', 12);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(sampleRate, 24);
+  wav.writeUInt32LE(sampleRate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write('data', 36);
+  wav.writeUInt32LE(dataSize, 40);
+  for (let index = 0; index < sampleCount; index += 1) {
+    const sample = Math.round(Math.sin(index / 20) * 8_000);
+    wav.writeInt16LE(sample, 44 + index * 2);
+  }
+  await writeFile(path, wav);
+}
+
 test.describe('media asset picker', () => {
   let app: ElectronApplication | undefined;
+  let page: Page | undefined;
   let comfy: Awaited<ReturnType<typeof startComfyMock>> | undefined;
   let tempDirectory: string | undefined;
+  let imagePath: string;
+  let audioPath: string;
   let pageErrors: Error[];
 
-  test.beforeEach(() => {
+  test.beforeEach(async () => {
     pageErrors = [];
-  });
-
-  test.afterEach(async () => {
-    try {
-      await app?.close();
-    } finally {
-      app = undefined;
-      await comfy?.close();
-      comfy = undefined;
-      if (tempDirectory) {
-        await rm(tempDirectory, { recursive: true, force: true });
-        tempDirectory = undefined;
-      }
-    }
-    expect.soft(pageErrors).toEqual([]);
-  });
-
-  test('keeps image picker controls inside narrow real Electron windows', async () => {
     tempDirectory = await mkdtemp(join(tmpdir(), 'smo-assets-e2e-'));
     const dataDirectory = join(tempDirectory, 'data');
     const outputDirectory = join(tempDirectory, 'output');
@@ -115,15 +126,19 @@ test.describe('media asset picker', () => {
       installRoot: join(tempDirectory, 'environment'),
       outputDirectory,
     });
-    const imagePath = join(mediaDirectory, 'narrow-picker.png');
-    await sharp({
-      create: {
-        width: 640,
-        height: 360,
-        channels: 3,
-        background: { r: 44, g: 122, b: 95 },
-      },
-    }).png().toFile(imagePath);
+    imagePath = join(mediaDirectory, 'narrow-picker.png');
+    audioPath = join(mediaDirectory, 'narrow-picker.wav');
+    await Promise.all([
+      sharp({
+        create: {
+          width: 640,
+          height: 360,
+          channels: 3,
+          background: { r: 44, g: 122, b: 95 },
+        },
+      }).png().toFile(imagePath),
+      writeWav(audioPath),
+    ]);
     comfy = await startComfyMock({ outputDirectory });
 
     app = await electron.launch({
@@ -143,10 +158,10 @@ test.describe('media asset picker', () => {
         SMO_DATA_DIRECTORY: dataDirectory,
         SMO_OUTPUT_DIRECTORY: outputDirectory,
         SMO_COMFYUI_BASE_URL: comfy.baseUrl,
-        SMO_TEST_FILE_DIALOG: '[]',
+        SMO_TEST_FILE_DIALOG: JSON.stringify([imagePath]),
       },
     });
-    const page = await app.firstWindow();
+    page = await app.firstWindow();
     page.on('pageerror', (error) => pageErrors.push(error));
     await expect(page).toHaveTitle('SMO.H3 Studio');
     await page.evaluate(async () => {
@@ -159,25 +174,114 @@ test.describe('media asset picker', () => {
       );
     });
     await page.reload();
+  });
 
-    await page.locator('#media-asset-image-button').click();
-    await page.getByLabel('选择要导入的图像素材').setInputFiles(imagePath);
-    await expect(page.locator('.media-asset-item')).toHaveCount(1);
-    await page.locator('#media-asset-avatars-button').click();
-    await expect(page.getByRole('heading', { name: '新建模特' })).toBeVisible();
+  test.afterEach(async () => {
+    try {
+      await app?.close();
+    } finally {
+      app = undefined;
+      page = undefined;
+      await comfy?.close();
+      comfy = undefined;
+      if (tempDirectory) {
+        await rm(tempDirectory, { recursive: true, force: true });
+        tempDirectory = undefined;
+      }
+    }
+    expect.soft(pageErrors).toEqual([]);
+  });
+
+  test('keeps image picker controls inside narrow real Electron windows', async () => {
+    await page!.locator('#media-asset-image-button').click();
+    await page!.getByLabel('选择要导入的图像素材').setInputFiles(imagePath);
+    await expect(page!.locator('.media-asset-item')).toHaveCount(1);
+    await page!.locator('#media-asset-avatars-button').click();
+    await expect(page!.getByRole('heading', { name: '新建模特' })).toBeVisible();
 
     for (const width of [480, 360, 320]) {
-      await setContentSize(app, page, width, 640);
+      await setContentSize(app!, page!, width, 640);
       if (width === 480) {
-        await page.getByRole('button', { name: '从素材库选择' }).click();
+        await page!.getByRole('button', { name: '从素材库选择' }).click();
       }
-      const dialog = page.getByRole('dialog', { name: '选择图像素材' });
+      const dialog = page!.getByRole('dialog', { name: '选择图像素材' });
       await expect(dialog).toBeVisible();
       const preview = dialog.locator('.media-asset-picker-preview-image img');
       await expect(preview).toBeVisible();
       await expect.poll(() => preview.evaluate((image: HTMLImageElement) => image.naturalWidth))
         .toBeGreaterThan(0);
-      await expectPickerWithinViewport(page);
+      await expectPickerWithinViewport(page!);
     }
+  });
+
+  test('keeps focus inside after a blank click and closes on document Escape', async () => {
+    await page!.locator('#media-asset-avatars-button').click();
+    await page!.getByLabel('模特名称').fill('空白点击前的名称');
+    await page!.getByRole('button', { name: '从素材库选择' }).click();
+    const dialog = page!.getByRole('dialog', { name: '选择图像素材' });
+    await expect(dialog.getByText('暂无图像素材')).toBeVisible();
+
+    await dialog.click({ position: { x: 4, y: 4 } });
+    const focus = await page!.evaluate(() => ({
+      inDialog: document.querySelector('[role="dialog"]')?.contains(document.activeElement),
+      isBody: document.activeElement === document.body,
+    }));
+    expect.soft(focus.inDialog).toBe(true);
+    expect.soft(focus.isBody).toBe(false);
+    await page!.keyboard.press('Escape');
+
+    await expect(dialog).toHaveCount(0);
+    await expect(page!.getByLabel('模特名称')).toHaveValue('空白点击前的名称');
+  });
+
+  test('preserves the complete avatar draft through an empty-library import round trip', async () => {
+    await page!.locator('#media-asset-avatars-button').click();
+    await page!.getByLabel('模特名称').fill('导入往返模特');
+    await page!.getByRole('button', { name: '选择照片' }).click();
+    await expect(page!.getByRole('img', { name: '待保存模特照片预览' })).toBeVisible();
+
+    await page!.getByRole('button', { name: '从素材库选择' }).click();
+    const picker = page!.getByRole('dialog', { name: '选择图像素材' });
+    await picker.getByRole('button', { name: '先去导入素材' }).click();
+    await expect(page!.getByRole('heading', { name: '图像素材', exact: true })).toBeVisible();
+    await page!.getByLabel('选择要导入的图像素材').setInputFiles(imagePath);
+    await expect(page!.locator('.media-asset-item')).toHaveCount(1);
+
+    await page!.locator('#media-asset-avatars-button').click();
+    await expect(page!.getByLabel('模特名称')).toHaveValue('导入往返模特');
+    await expect(page!.getByRole('img', { name: '待保存模特照片预览' })).toBeVisible();
+    await expect(page!.getByText('narrow-picker.png', { exact: true })).toBeVisible();
+
+    await page!.getByRole('button', { name: '从素材库选择' }).click();
+    const refilledPicker = page!.getByRole('dialog', { name: '选择图像素材' });
+    await refilledPicker.getByRole('button', { name: /^选择 / }).click();
+    await page!.getByRole('button', { name: '保存模特' }).click();
+    await expect(page!.locator('.avatar-list .avatar-item')).toHaveCount(1);
+    await expect(page!.locator('.avatar-list')).toContainText('导入往返模特');
+  });
+
+  test('keeps a long-named native audio player usable at 320 by 480', async () => {
+    const longName = '长'.repeat(120);
+    await page!.locator('#media-asset-audio-button').click();
+    await page!.getByLabel('选择要导入的音频素材').setInputFiles(audioPath);
+    await expect(page!.locator('.media-asset-item')).toHaveCount(1);
+    await page!.getByRole('button', { name: /^重命名 / }).click();
+    const renameDialog = page!.getByRole('dialog', { name: '重命名素材' });
+    await renameDialog.getByLabel('素材名称').fill(longName);
+    await renameDialog.getByRole('button', { name: '保存名称' }).click();
+    await expect(page!.getByRole('heading', { name: longName })).toBeVisible();
+
+    await page!.locator('#studio-speech-button').click();
+    await setContentSize(app!, page!, 320, 480);
+    const speechPanel = page!.locator('#speech-main-panel');
+    await speechPanel.getByRole('button', { name: '从素材库选择' }).click();
+    const dialog = page!.getByRole('dialog', { name: '选择音频素材' });
+    const player = dialog.getByLabel(`试听 ${longName}`);
+    await expect(player).toBeVisible();
+    await expect(player).toHaveAttribute('controls');
+    await expect.poll(() => player.evaluate((audio: HTMLAudioElement) => audio.readyState))
+      .toBeGreaterThanOrEqual(1);
+    await expect(dialog.locator('.media-asset-picker-item-copy strong')).toHaveText(longName);
+    await expectPickerWithinViewport(page!);
   });
 });

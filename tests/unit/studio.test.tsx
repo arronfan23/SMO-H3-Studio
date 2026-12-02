@@ -1316,6 +1316,28 @@ describe('SMO.H3 Studio navigation and avatars', () => {
 
     expect(await screen.findByRole('heading', { name: '图像素材' })).toBeVisible();
     expect(screen.getByRole('button', { name: '导入图像' })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(document.querySelector('.main-content')).toContain(document.activeElement);
+    });
+    expect(document.activeElement).not.toHaveClass('titlebar-button');
+  });
+
+  test('keeps the avatar name and photo draft when leaving and returning to the page', async () => {
+    smo.avatars.list.mockResolvedValue([]);
+    smo.files.selectImage.mockResolvedValue('G:\\photos\\persistent-draft.png');
+    render(<App />);
+    await openEmptyAvatarCreation();
+
+    fireEvent.change(screen.getByLabelText('模特名称'), { target: { value: '保留的模特草稿' } });
+    fireEvent.click(screen.getByRole('button', { name: '选择照片' }));
+    await screen.findByRole('img', { name: '待保存模特照片预览' });
+    fireEvent.click(screen.getByRole('button', { name: '图像素材', exact: true }));
+    await screen.findByRole('heading', { name: '图像素材' });
+    fireEvent.click(screen.getByRole('button', { name: '数字模特', exact: true }));
+
+    expect(screen.getByLabelText('模特名称')).toHaveValue('保留的模特草稿');
+    expect(screen.getByRole('img', { name: '待保存模特照片预览' })).toBeInTheDocument();
+    expect(screen.getByText('persistent-draft.png')).toBeInTheDocument();
   });
 });
 

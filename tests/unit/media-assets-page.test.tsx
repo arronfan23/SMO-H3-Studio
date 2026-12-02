@@ -433,6 +433,19 @@ describe('MediaAssetPickerDialog', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  test('closes on a document Escape even after focus leaves the dialog', async () => {
+    listAssets.mockResolvedValue([imageAsset]);
+    const { onClose } = await renderAssetPicker();
+
+    const search = await screen.findByRole('textbox', { name: '搜索图像素材' });
+    await waitFor(() => expect(search).toHaveFocus());
+    search.blur();
+    expect(document.body).toHaveFocus();
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   test('keeps forward and reverse Tab navigation inside the modal', async () => {
     listAssets.mockResolvedValue([imageAsset]);
     await renderAssetPicker();

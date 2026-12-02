@@ -99,6 +99,7 @@ interface StudioApplicationProps {
 function StudioApplication({ initialModelDirectory }: StudioApplicationProps) {
   const [page, setPage] = useState<PageId>('studio');
   const [sanmaoVisited, setSanmaoVisited] = useState(false);
+  const [avatarsVisited, setAvatarsVisited] = useState(false);
   const [imageAssetsVisited, setImageAssetsVisited] = useState(false);
   const [audioAssetsVisited, setAudioAssetsVisited] = useState(false);
   const [settingsService, setSettingsService] = useState<'polish' | 'sanmao'>('polish');
@@ -120,6 +121,7 @@ function StudioApplication({ initialModelDirectory }: StudioApplicationProps) {
 
   useEffect(() => {
     if (page === 'sanmao') setSanmaoVisited(true);
+    if (page === 'avatars') setAvatarsVisited(true);
     if (page === 'asset-image') setImageAssetsVisited(true);
     if (page === 'asset-audio') setAudioAssetsVisited(true);
   }, [page]);
@@ -425,7 +427,7 @@ function StudioApplication({ initialModelDirectory }: StudioApplicationProps) {
             )}
           </nav>
         </aside>
-        <main className="main-content">
+        <main className="main-content" data-media-picker-global-root>
           <div hidden={page !== 'studio'}>
             <StudioPage
               avatar={selectedAvatar}
@@ -451,15 +453,17 @@ function StudioApplication({ initialModelDirectory }: StudioApplicationProps) {
               />
             </div>
           )}
-          {page === 'avatars' && (
-            <AvatarsPage
-              avatars={avatars}
-              selectedAvatarId={selectedAvatarId}
-              error={avatarsError}
-              onSelect={setSelectedAvatarId}
-              onCreated={avatarCreated}
-              onChanged={refreshAvatars}
-            />
+          {avatarsVisited && (
+            <div id="media-assets-avatars-panel" hidden={page !== 'avatars'}>
+              <AvatarsPage
+                avatars={avatars}
+                selectedAvatarId={selectedAvatarId}
+                error={avatarsError}
+                onSelect={setSelectedAvatarId}
+                onCreated={avatarCreated}
+                onChanged={refreshAvatars}
+              />
+            </div>
           )}
           {imageAssetsVisited && (
             <div id="media-assets-image-panel" hidden={page !== 'asset-image'}>
