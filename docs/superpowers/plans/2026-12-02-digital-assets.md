@@ -33,7 +33,7 @@
 
 **文件：** `src/shared/types.ts`、`src/shared/ipc.ts`、`src/main/store.ts`、`src/main/media-assets.ts`、`src/main/ipc.ts`、`src/preload/index.ts`、`src/main/app-services.ts`、`tests/unit/media-assets.test.ts`、`tests/unit/store.test.ts`、`tests/unit/ipc.test.ts`
 
-- [ ] **步骤 1：编写存储失败测试**
+- [x] **步骤 1：编写存储失败测试**
 
 覆盖 `media_assets` 建表、图像/音频导入、真实副本、SHA-256 去重、同名不同内容不覆盖、重命名、重启恢复和授权使用。新增删除用例：
 
@@ -46,13 +46,13 @@ await expect(service.delete({ id: referencedByFailedWork.id }))
 
 同时覆盖非法扩展、非授权路径、符号链接、目录穿越、导入失败清理，以及删除原始文件时源文件仍存在。
 
-- [ ] **步骤 2：运行测试确认服务缺失**
+- [x] **步骤 2：运行测试确认服务缺失**
 
 运行：`npx vitest run tests/unit/media-assets.test.ts tests/unit/store.test.ts tests/unit/ipc.test.ts --reporter=dot`
 
 预期：FAIL，`MediaAssetService` 或 `assets:*` IPC 不存在。
 
-- [ ] **步骤 3：实现元数据、导入和删除**
+- [x] **步骤 3：实现元数据、导入和删除**
 
 `MediaAssetService` 仅接受 `MediaRegistry` 已授权路径，计算真实文件哈希并写入 UUID 受管副本。`Store` 提供 `listMediaAssets`、`createMediaAsset`、`findMediaAsset`、`renameMediaAsset`、`deleteMediaAsset`。
 
@@ -72,7 +72,7 @@ assets.delete({ id: string }): Promise<{ id: string }>
 
 每项导入返回独立结果，部分失败不影响其他文件。删除前检查数字模特、pending/running 和 failed 作品引用；已完成作品输出与原始文件不受影响。文件删除使用安全句柄和 containment 复核。
 
-- [ ] **步骤 4：运行测试并提交**
+- [x] **步骤 4：运行测试并提交**
 
 运行：`npx vitest run tests/unit/media-assets.test.ts tests/unit/store.test.ts tests/unit/ipc.test.ts --reporter=dot`
 
