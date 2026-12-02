@@ -494,6 +494,71 @@ describe('SMO.H3 Studio navigation and avatars', () => {
     }
   });
 
+  test('制作台和数字资产目录左右键控制焦点与展开并保留当前选中页', async () => {
+    await renderStudio();
+
+    const directories = [
+      {
+        parent: '制作台',
+        activeChild: '视频',
+        groupId: 'studio-mode-navigation',
+        panelId: 'video-main-panel',
+      },
+      {
+        parent: '数字资产',
+        activeChild: '图像素材',
+        groupId: 'media-asset-navigation',
+        panelId: 'media-assets-image-panel',
+      },
+    ];
+
+    for (const directory of directories) {
+      const navigation = screen.getByRole('navigation', { name: '主导航' });
+      const parent = within(navigation).getByRole('button', {
+        name: directory.parent,
+        exact: true,
+      });
+      const activeChild = within(navigation).getByRole('button', {
+        name: directory.activeChild,
+        exact: true,
+      });
+      if (directory.parent === '数字资产') {
+        fireEvent.click(activeChild);
+        await screen.findByRole('heading', { name: '图像素材' });
+      }
+      const panel = document.getElementById(directory.panelId);
+      expect(panel).toBeVisible();
+      expect(parent).toHaveAttribute('aria-current', 'page');
+      expect(activeChild).toHaveAttribute('aria-current', 'page');
+
+      activeChild.focus();
+      fireEvent.keyDown(activeChild, { key: 'ArrowLeft' });
+      expect(parent).toHaveFocus();
+      expect(parent).toHaveAttribute('aria-expanded', 'true');
+      expect(document.getElementById(directory.groupId)).toBeVisible();
+      expect(activeChild).toHaveAttribute('aria-current', 'page');
+      expect(panel).toBeVisible();
+
+      fireEvent.keyDown(parent, { key: 'ArrowLeft' });
+      expect(parent).toHaveFocus();
+      expect(parent).toHaveAttribute('aria-expanded', 'false');
+      expect(document.getElementById(directory.groupId)).not.toBeVisible();
+      expect(activeChild).toHaveAttribute('tabindex', '-1');
+      expect(parent).toHaveAttribute('aria-current', 'page');
+      expect(activeChild).toHaveAttribute('aria-current', 'page');
+      expect(panel).toBeVisible();
+
+      fireEvent.keyDown(parent, { key: 'ArrowRight' });
+      expect(parent).toHaveFocus();
+      expect(parent).toHaveAttribute('aria-expanded', 'true');
+      expect(document.getElementById(directory.groupId)).toBeVisible();
+      expect(activeChild).toHaveAttribute('tabindex', '0');
+      expect(parent).toHaveAttribute('aria-current', 'page');
+      expect(activeChild).toHaveAttribute('aria-current', 'page');
+      expect(panel).toBeVisible();
+    }
+  });
+
   test('素材页与制作台往返保留制作草稿和素材搜索草稿', async () => {
     await renderStudio();
     fireEvent.change(textVideoField('原始文字'), {
