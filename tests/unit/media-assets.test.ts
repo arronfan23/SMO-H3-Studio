@@ -576,6 +576,73 @@ describe('managed media import', () => {
     await expect(readFile(sourcePath)).resolves.toEqual(Buffer.from('linked bytes'));
   });
 
+  test.each(['image', 'audio'] as const)(
+    'rejects a %s source whose directory changes after authorization',
+    async (kind) => {
+      const harness = await createHarness();
+      const extension = kind === 'image' ? 'png' : 'wav';
+      const sourceBytes = `${kind} source bytes`;
+      const sourcePath = await harness.addSource(
+        `${kind}/source.${extension}`,
+        sourceBytes,
+        kind,
+      );
+      const sourceDirectory = dirname(sourcePath);
+      const renamedSourceDirectory = join(
+        harness.directory,
+        'sources',
+        `${kind}-original`,
+      );
+      const outsideDirectory = join(harness.directory, `${kind}-outside`);
+      const outsidePath = join(outsideDirectory, basename(sourcePath));
+      await mkdir(outsideDirectory, { recursive: true });
+      await writeFile(outsidePath, 'outside bytes');
+
+      const authorize = kind === 'image'
+        ? harness.mediaRegistry.isSelectedImage.bind(harness.mediaRegistry)
+        : harness.mediaRegistry.isSelectedFile.bind(harness.mediaRegistry);
+      const authorization = kind === 'image'
+        ? vi.spyOn(harness.mediaRegistry, 'isSelectedImage')
+        : vi.spyOn(harness.mediaRegistry, 'isSelectedFile');
+      let replaced = false;
+      authorization.mockImplementation(async (path: string) => {
+        const allowed = await authorize(path);
+        if (allowed && !replaced) {
+          replaced = true;
+          renameSync(sourceDirectory, renamedSourceDirectory);
+          symlinkSync(outsideDirectory, sourceDirectory, 'junction');
+        }
+        return allowed;
+      });
+
+      const outcome: { asset: MediaAsset; duplicate: boolean } | Error =
+        await harness.service.importMediaAsset(kind, sourcePath)
+          .catch((error: unknown) => error as Error);
+      const importedBytes = outcome instanceof Error
+        ? null
+        : await readFile(outcome.asset.path, 'utf8');
+
+      expect({
+        error: outcome instanceof Error ? outcome.message : null,
+        importedBytes,
+        assetCount: harness.store.listMediaAssets().length,
+        outsideBytes: await readFile(outsidePath, 'utf8'),
+        originalBytes: await readFile(
+          join(renamedSourceDirectory, basename(sourcePath)),
+          'utf8',
+        ),
+        replacementVisibleAtSource: await readFile(sourcePath, 'utf8'),
+      }).toEqual({
+        error: expect.stringMatching(/identity|changed/i),
+        importedBytes: null,
+        assetCount: 0,
+        outsideBytes: 'outside bytes',
+        originalBytes: sourceBytes,
+        replacementVisibleAtSource: 'outside bytes',
+      });
+    },
+  );
+
   test('cleans temporary and destination files when the database insert fails', async () => {
     const harness = await createHarness();
     const sourcePath = await harness.addSource('cleanup.png', 'cleanup bytes');

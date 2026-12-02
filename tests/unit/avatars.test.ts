@@ -7,6 +7,7 @@ import {
   readdir,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -21,6 +22,7 @@ import { Store } from '../../src/main/store';
 describe('AvatarService', () => {
   let directory: string;
   let avatarsDirectory: string;
+  let assetsImagesDirectory: string;
   let store: Store;
   let service: AvatarService;
   let registry: MediaRegistry;
@@ -29,13 +31,20 @@ describe('AvatarService', () => {
   beforeEach(async () => {
     directory = await mkdtemp(join(tmpdir(), 'smo-avatars-'));
     avatarsDirectory = join(directory, 'managed-avatars');
+    assetsImagesDirectory = join(directory, 'assets', 'images');
     store = new Store(join(directory, 'avatars.db'));
     registry = new MediaRegistry({
       avatarsDirectory,
       outputDirectory: join(directory, 'output'),
+      assetsImagesDirectory,
     });
     showOpenDialog = vi.fn<FileDialog['showOpenDialog']>();
-    service = new AvatarService({ avatarsDirectory, store, mediaRegistry: registry });
+    service = new AvatarService({
+      avatarsDirectory,
+      assetsImagesDirectory,
+      store,
+      mediaRegistry: registry,
+    });
   });
 
   afterEach(async () => {
@@ -65,6 +74,59 @@ describe('AvatarService', () => {
     expect(store.listAvatars()).toEqual([avatar]);
     const mediaUrl = await registry.createMediaUrl(avatar.photoPath);
     expect(registry.resolveMediaUrl(mediaUrl)).toBe(await realpath(avatar.photoPath));
+  });
+
+  test('references an authorized managed asset and preserves it when deleting the avatar', async () => {
+    await mkdir(assetsImagesDirectory, { recursive: true });
+    const source = join(assetsImagesDirectory, 'shared-image.png');
+    await writeFile(source, 'shared-image-data');
+    await registry.authorizeSelectedImage(source);
+    const asset = store.createMediaAsset({
+      id: 'shared-image-asset',
+      kind: 'image',
+      name: 'Shared image',
+      originalName: 'shared-image.png',
+      path: source,
+      extension: '.png',
+      sizeBytes: 17,
+      sha256: 'a'.repeat(64),
+    });
+
+    const avatar = await service.createAvatar({
+      name: 'Shared asset avatar',
+      photoPath: source,
+    });
+
+    expect(avatar.photoPath).toBe(source);
+    expect(store.listAvatars()).toEqual([avatar]);
+    expect(() => store.assertMediaAssetNotReferenced(asset.id)).toThrow(
+      /referenced by avatar.*Shared asset avatar/i,
+    );
+    await expect(readdir(avatarsDirectory)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    await service.deleteAvatar(avatar.id);
+
+    expect(store.listAvatars()).toEqual([]);
+    expect(() => store.assertMediaAssetNotReferenced(asset.id)).not.toThrow();
+    expect(await readFile(source, 'utf8')).toBe('shared-image-data');
+  });
+
+  test('rejects an unauthorized junction path inside the asset image directory', async () => {
+    await mkdir(assetsImagesDirectory, { recursive: true });
+    const outsideDirectory = join(directory, 'outside');
+    await mkdir(outsideDirectory, { recursive: true });
+    await writeFile(join(outsideDirectory, 'outside.png'), 'outside-image-data');
+    const linkedDirectory = join(assetsImagesDirectory, 'linked');
+    await symlink(outsideDirectory, linkedDirectory, 'junction');
+    const linkedSource = join(linkedDirectory, 'outside.png');
+
+    await expect(
+      service.createAvatar({ name: 'Linked avatar', photoPath: linkedSource }),
+    ).rejects.toThrow(/selectImage/i);
+
+    expect(store.listAvatars()).toEqual([]);
+    expect(await readFile(join(outsideDirectory, 'outside.png'), 'utf8'))
+      .toBe('outside-image-data');
   });
 
   test('导入 managed 输出图像会复制独立资产，重复导入生成不同 UUID', async () => {

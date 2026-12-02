@@ -396,7 +396,7 @@ export class MediaAssetService {
 
     let sourceStats;
     try {
-      sourceStats = await lstat(sourcePath);
+      sourceStats = await lstat(sourcePath, { bigint: true });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         throw new Error('Media asset source file does not exist');
@@ -419,8 +419,12 @@ export class MediaAssetService {
 
     const handle = await open(canonicalPath, 'r');
     try {
-      if (!(await handle.stat()).isFile()) {
+      const openedStats = await handle.stat({ bigint: true });
+      if (!openedStats.isFile()) {
         throw new Error('Media asset source handle must refer to a regular file');
+      }
+      if (openedStats.dev !== sourceStats.dev || openedStats.ino !== sourceStats.ino) {
+        throw new Error('Media asset source file identity changed during authorization');
       }
     } catch (error) {
       await handle.close();

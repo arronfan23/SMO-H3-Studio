@@ -1,6 +1,6 @@
 import { test, expect, _electron as electron } from '@playwright/test';
 import type { ElectronApplication, Page } from '@playwright/test';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -345,6 +345,7 @@ test.describe('media asset picker', () => {
   });
 
   test('preserves the complete avatar draft through an empty-library import round trip', async () => {
+    const originalBytes = await readFile(imagePath);
     await page!.locator('#media-asset-avatars-button').click();
     await page!.getByLabel('模特名称').fill('导入往返模特');
     await page!.getByRole('button', { name: '选择照片' }).click();
@@ -368,6 +369,51 @@ test.describe('media asset picker', () => {
     await page!.getByRole('button', { name: '保存模特' }).click();
     await expect(page!.locator('.avatar-list .avatar-item')).toHaveCount(1);
     await expect(page!.locator('.avatar-list')).toContainText('导入往返模特');
+
+    const dataDirectory = join(tempDirectory!, 'data');
+    const [asset] = await listAssets(page!);
+    const avatars = await page!.evaluate(async () => {
+      const api = (window as unknown as { smo: SmoApi }).smo;
+      return api.avatars.list();
+    });
+    const expectNoAvatarCopies = async (): Promise<void> => {
+      const copies = await readdir(join(dataDirectory, 'avatars'))
+        .catch((error: NodeJS.ErrnoException) => {
+          if (error.code === 'ENOENT') return [];
+          throw error;
+        });
+      expect(copies).toEqual([]);
+    };
+    expect(avatars).toHaveLength(1);
+    expect(avatars[0].photoPath).toBe(asset.path);
+    await expectNoAvatarCopies();
+
+    await page!.locator('#media-asset-image-button').click();
+    await expectDeleteBlocked(
+      page!,
+      'narrow-picker',
+      /referenced by avatar.*导入往返模特/i,
+    );
+    expect(await readFile(asset.path)).toEqual(originalBytes);
+
+    await page!.locator('#media-asset-avatars-button').click();
+    const avatarItem = page!.locator('.avatar-list .avatar-item')
+      .filter({ hasText: '导入往返模特' });
+    await avatarItem.getByRole('button', { name: '删除 导入往返模特' }).click();
+    const deleteAvatar = page!.getByRole('dialog', { name: '删除模特' });
+    await deleteAvatar.getByRole('button', { name: '确认删除' }).click();
+    await expect(avatarItem).toHaveCount(0);
+    expect(await readFile(asset.path)).toEqual(originalBytes);
+    await expectNoAvatarCopies();
+
+    await page!.locator('#media-asset-image-button').click();
+    await page!.getByRole('button', { name: '删除 narrow-picker', exact: true }).click();
+    const deleteAsset = page!.getByRole('dialog', { name: '删除素材' });
+    await deleteAsset.getByRole('button', { name: '确认删除' }).click();
+    await expect(deleteAsset).toHaveCount(0);
+    await expect(page!.locator('#media-assets-image-panel .media-asset-item')).toHaveCount(0);
+    await expect(readFile(asset.path)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(imagePath)).toEqual(originalBytes);
   });
 
   test('keeps a long-named native audio player usable at 320 by 480', async () => {

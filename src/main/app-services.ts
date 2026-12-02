@@ -560,6 +560,7 @@ export async function createAppServices(
     store = new Store(join(dataDirectory, 'studio.sqlite'));
     const avatars = new AvatarService({
       avatarsDirectory: join(dataDirectory, 'avatars'),
+      assetsImagesDirectory: join(dataDirectory, 'assets', 'images'),
       store,
       mediaRegistry,
     });
