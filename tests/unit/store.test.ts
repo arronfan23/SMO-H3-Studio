@@ -335,6 +335,22 @@ describe('media asset library', () => {
     });
   });
 
+  test('makes deletion completion and cancellation idempotent', () => {
+    withStore((store) => {
+      const completed = store.createMediaAsset(makeMediaAsset('completed-asset'));
+      store.beginMediaAssetDeletion(completed.id);
+      expect(store.completeMediaAssetDeletion(completed.id)).toEqual(completed);
+      expect(store.completeMediaAssetDeletion(completed.id)).toBeNull();
+      expect(store.cancelMediaAssetDeletion(completed.id)).toBeNull();
+
+      const cancelled = store.createMediaAsset(makeMediaAsset('cancelled-asset'));
+      store.beginMediaAssetDeletion(cancelled.id);
+      expect(store.cancelMediaAssetDeletion(cancelled.id)).toEqual(cancelled);
+      expect(store.cancelMediaAssetDeletion(cancelled.id)).toEqual(cancelled);
+      expect(store.findMediaAsset(cancelled.id)).toEqual(cancelled);
+    });
+  });
+
   test('retains media assets after closing and reopening the database', () => {
     const databasePath = makeTemporaryDatabasePath();
     const asset = withStore(

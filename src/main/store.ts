@@ -475,7 +475,11 @@ export class Store {
   deleteMediaAsset(id: string): MediaAsset {
     const asset = this.beginMediaAssetDeletion(id);
     try {
-      return this.completeMediaAssetDeletion(id);
+      const deleted = this.completeMediaAssetDeletion(id);
+      if (deleted === null) {
+        throw new Error(`Media asset not found: ${id}`);
+      }
+      return deleted;
     } catch (error) {
       this.cancelMediaAssetDeletion(id);
       throw error;
@@ -514,33 +518,23 @@ export class Store {
     }
   }
 
-  cancelMediaAssetDeletion(id: string): MediaAsset {
+  cancelMediaAssetDeletion(id: string): MediaAsset | null {
     const asset = this.findMediaAsset(id);
     if (asset === null) {
-      throw new Error(`Media asset not found: ${id}`);
+      return null;
     }
-    const result = this.db
-      .prepare(
-        'UPDATE media_assets SET deletePending = 0 WHERE id = ? AND deletePending = 1',
-      )
+    this.db
+      .prepare('UPDATE media_assets SET deletePending = 0 WHERE id = ? AND deletePending = 1')
       .run(id);
-    if (result.changes !== 1) {
-      throw new Error(`Media asset deletion is not pending: ${id}`);
-    }
     return asset;
   }
 
-  completeMediaAssetDeletion(id: string): MediaAsset {
+  completeMediaAssetDeletion(id: string): MediaAsset | null {
     const asset = this.findMediaAsset(id);
     if (asset === null) {
-      throw new Error(`Media asset not found: ${id}`);
+      return null;
     }
-    const result = this.db
-      .prepare('DELETE FROM media_assets WHERE id = ? AND deletePending = 1')
-      .run(id);
-    if (result.changes !== 1) {
-      throw new Error(`Media asset deletion is not pending: ${id}`);
-    }
+    this.db.prepare('DELETE FROM media_assets WHERE id = ? AND deletePending = 1').run(id);
     return asset;
   }
 

@@ -356,6 +356,29 @@ describe('managed media import', () => {
     expect(harness.store.findMediaAsset(result.asset.id)).toEqual(result.asset);
   });
 
+  test('coalesces concurrent imports reconciling the same vanished pending asset', async () => {
+    const harness = await createHarness();
+    const first = await importImage(harness, 'vanished.png', 'shared pending bytes');
+    const secondPath = await harness.addSource('second.png', 'shared pending bytes');
+    const thirdPath = await harness.addSource('third.png', 'shared pending bytes');
+    harness.store.beginMediaAssetDeletion(first.asset.id);
+    await rm(first.asset.path);
+    const complete = vi.spyOn(harness.store, 'completeMediaAssetDeletion');
+
+    const results = await Promise.all([
+      harness.service.importMediaAsset('image', secondPath),
+      harness.service.importMediaAsset('image', thirdPath),
+    ]);
+
+    expect(
+      complete.mock.calls.filter(([id]) => id === first.asset.id),
+    ).toHaveLength(1);
+    expect(results.map((result) => result.duplicate).sort()).toEqual([false, true]);
+    expect(new Set(results.map((result) => result.asset.id)).size).toBe(1);
+    expect(harness.store.findMediaAsset(first.asset.id)).toBeNull();
+    expect(harness.store.listMediaAssets()).toHaveLength(1);
+  });
+
   test('allows identical bytes as separate image and audio assets', async () => {
     const harness = await createHarness();
     const imagePath = await harness.addSource('same.png', 'same bytes');

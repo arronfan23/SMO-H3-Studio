@@ -262,6 +262,7 @@ export class MediaAssetService {
   private readonly deleteFile: (filePath: string, managedRoot: string) => Promise<void>;
   private readonly operations = new Set<Promise<unknown>>();
   private readonly deletions = new Map<string, Promise<void>>();
+  private readonly reconciliations = new Map<string, Promise<void>>();
   private acceptingOperations = true;
   private closePromise: Promise<void> | null = null;
 
@@ -525,7 +526,7 @@ export class MediaAssetService {
   private async performDeleteMediaAsset(id: string): Promise<void> {
     if (this.store.isMediaAssetDeletionPending(id)) {
       const pending = this.store.findMediaAsset(id);
-      if (pending === null) throw new Error(`Media asset not found: ${id}`);
+      if (pending === null) return;
       await this.reconcilePendingDeletion(pending);
       if (this.store.findMediaAsset(id) === null) return;
     }
@@ -571,13 +572,28 @@ export class MediaAssetService {
     this.store.completeMediaAssetDeletion(id);
   }
 
-  private async reconcilePendingDeletion(asset: MediaAsset): Promise<void> {
-    const managedFile = await this.validateManagedFile(asset);
-    if (managedFile === null) {
-      this.store.completeMediaAssetDeletion(asset.id);
-    } else {
-      this.store.cancelMediaAssetDeletion(asset.id);
-    }
+  private reconcilePendingDeletion(asset: MediaAsset): Promise<void> {
+    const existing = this.reconciliations.get(asset.id);
+    if (existing !== undefined) return existing;
+    const reconciliation = (async () => {
+      const current = this.store.findMediaAsset(asset.id);
+      if (current === null) return;
+      const managedFile = await this.validateManagedFile(current);
+      if (!this.store.isMediaAssetDeletionPending(asset.id)) return;
+      if (managedFile === null) {
+        this.store.completeMediaAssetDeletion(asset.id);
+      } else {
+        this.store.cancelMediaAssetDeletion(asset.id);
+      }
+    })();
+    this.reconciliations.set(asset.id, reconciliation);
+    const clear = (): void => {
+      if (this.reconciliations.get(asset.id) === reconciliation) {
+        this.reconciliations.delete(asset.id);
+      }
+    };
+    reconciliation.then(clear, clear);
+    return reconciliation;
   }
 
   private async failDeletionAndCancel(id: string, cause: unknown): Promise<never> {
