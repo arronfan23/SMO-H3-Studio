@@ -169,6 +169,6 @@ git commit -m "Use digital assets in production forms"
 
 预期：双产物与 package 测试全部通过，生成 `release/SHA256SUMS-0.6.6.txt`。
 
-- [ ] **步骤 4：发布与覆盖安装**
+- [x] **步骤 4：发布与覆盖安装**
 
 推送代码和 `v0.6.5` 的下一版本 `v0.6.6`，上传双产物和 SHA-256 清单并核对远端 digest。覆盖安装到 `G:\SMO-H3-Studio-Installed`，用本机测试素材验证重启恢复后清理未使用的测试资产，不删除用户原始素材、模特、作品或模型。
