@@ -1,6 +1,6 @@
 // @vitest-environment node
 
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
@@ -71,5 +71,27 @@ describe('MediaRegistry managed image authorization', () => {
     await expect(restarted.isSelectedFile(audio)).resolves.toBe(true);
     const restartedUrl = await restarted.createMediaUrl(image);
     expect(restarted.resolveMediaUrl(restartedUrl)).toBe(image);
+  });
+
+  test('rejects an asset root replaced by a junction instead of authorizing outside files', async () => {
+    const imagesDirectory = join(directory, 'assets', 'images');
+    const movedDirectory = join(directory, 'assets', 'images-real');
+    const outsideDirectory = join(directory, 'outside-images');
+    await mkdir(imagesDirectory, { recursive: true });
+    await mkdir(outsideDirectory, { recursive: true });
+    const outsideImage = join(outsideDirectory, 'escape.png');
+    await writeFile(outsideImage, 'outside-image');
+    const assetRegistry = new MediaRegistry({
+      avatarsDirectory: join(directory, 'avatars'),
+      outputDirectory,
+      assetsImagesDirectory: imagesDirectory,
+    });
+    await rename(imagesDirectory, movedDirectory);
+    await symlink(outsideDirectory, imagesDirectory, 'junction');
+    const alias = join(imagesDirectory, 'escape.png');
+
+    await expect(assetRegistry.isSelectedImage(alias)).resolves.toBe(false);
+    await expect(assetRegistry.isSelectedFile(alias)).resolves.toBe(false);
+    await expect(assetRegistry.createMediaUrl(alias)).rejects.toThrow(/not allowed/i);
   });
 });

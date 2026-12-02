@@ -20,6 +20,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { MediaAssetService } from '../../src/main/media-assets';
 import { MediaRegistry } from '../../src/main/media';
@@ -31,6 +32,33 @@ import type {
   MediaAssetKind,
   WorkStatus,
 } from '../../src/shared/types';
+
+const publishRace = vi.hoisted(() => ({
+  enabled: false,
+  destination: '',
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  const { writeFileSync: writeCompetitor } = await import('node:fs');
+  const compete = (destination: string): void => {
+    if (!publishRace.enabled) return;
+    publishRace.enabled = false;
+    publishRace.destination = destination;
+    writeCompetitor(destination, 'competing destination bytes');
+  };
+  return {
+    ...actual,
+    rename: (async (oldPath: string, newPath: string) => {
+      compete(newPath);
+      return actual.rename(oldPath, newPath);
+    }) as typeof actual.rename,
+    link: (async (oldPath: string, newPath: string) => {
+      compete(newPath);
+      return actual.link(oldPath, newPath);
+    }) as typeof actual.link,
+  };
+});
 
 const directories: string[] = [];
 const stores: Store[] = [];
@@ -158,6 +186,8 @@ async function importImage(
 }
 
 afterEach(async () => {
+  publishRace.enabled = false;
+  publishRace.destination = '';
   vi.restoreAllMocks();
   vi.useRealTimers();
   for (const store of stores.splice(0)) {
@@ -249,6 +279,83 @@ describe('managed media import', () => {
     await expect(readFile(secondPath)).resolves.toEqual(Buffer.from('same bytes'));
   });
 
+  test('does not return a deletePending duplicate while an active deletion completes', async () => {
+    let releaseDelete!: () => void;
+    let markDeleteStarted!: () => void;
+    const deleteStarted = new Promise<void>((resolve) => {
+      markDeleteStarted = resolve;
+    });
+    const deleteGate = new Promise<void>((resolve) => {
+      releaseDelete = resolve;
+    });
+    const harness = await createHarness({
+      deleteFile: async (filePath) => {
+        if (basename(filePath).startsWith('.')) {
+          await rm(filePath);
+          return;
+        }
+        markDeleteStarted();
+        await deleteGate;
+        await rm(filePath);
+      },
+    });
+    const first = await importImage(harness, 'pending-duplicate.png', 'pending bytes');
+    const secondPath = await harness.addSource('replacement.png', 'pending bytes');
+    const deletion = harness.service.deleteMediaAsset(first.asset.id);
+    await deleteStarted;
+    let markDuplicateChecked!: () => void;
+    const duplicateChecked = new Promise<void>((resolve) => {
+      markDuplicateChecked = resolve;
+    });
+    const listMediaAssets = harness.store.listMediaAssets.bind(harness.store);
+    let signaled = false;
+    vi.spyOn(harness.store, 'listMediaAssets').mockImplementation((kind) => {
+      const assets = listMediaAssets(kind);
+      if (!signaled && assets.some((asset) => asset.id === first.asset.id)) {
+        signaled = true;
+        markDuplicateChecked();
+      }
+      return assets;
+    });
+
+    const secondPromise = harness.service.importMediaAsset('image', secondPath);
+    await duplicateChecked;
+    releaseDelete();
+    const [second] = await Promise.all([secondPromise, deletion]);
+
+    expect(second.duplicate).toBe(false);
+    expect(second.asset.id).not.toBe(first.asset.id);
+    expect(harness.store.findMediaAsset(first.asset.id)).toBeNull();
+    expect(harness.store.findMediaAsset(second.asset.id)).toEqual(second.asset);
+  });
+
+  test('retries a unique conflict after a conflicting pending row is reconciled', async () => {
+    const harness = await createHarness();
+    const sourcePath = await harness.addSource('conflict.png', 'conflict bytes');
+    const createMediaAsset = harness.store.createMediaAsset.bind(harness.store);
+    let injected = false;
+    vi.spyOn(harness.store, 'createMediaAsset').mockImplementation((input) => {
+      if (!injected) {
+        injected = true;
+        const conflicting = createMediaAsset({
+          ...input,
+          id: 'pending-conflict',
+          path: join(harness.directory, 'assets', 'images', 'pending-conflict.png'),
+        });
+        harness.store.beginMediaAssetDeletion(conflicting.id);
+        throw new Error('UNIQUE constraint failed: media_assets.kind, media_assets.sha256');
+      }
+      return createMediaAsset(input);
+    });
+
+    const result = await harness.service.importMediaAsset('image', sourcePath);
+
+    expect(result.duplicate).toBe(false);
+    expect(result.asset.id).not.toBe('pending-conflict');
+    expect(harness.store.findMediaAsset('pending-conflict')).toBeNull();
+    expect(harness.store.findMediaAsset(result.asset.id)).toEqual(result.asset);
+  });
+
   test('allows identical bytes as separate image and audio assets', async () => {
     const harness = await createHarness();
     const imagePath = await harness.addSource('same.png', 'same bytes');
@@ -279,6 +386,24 @@ describe('managed media import', () => {
     await expect(readFile(second.asset.path)).resolves.toEqual(
       Buffer.from('second contents'),
     );
+  });
+
+  test('never overwrites a competing destination during publication', async () => {
+    const harness = await createHarness();
+    const sourcePath = await harness.addSource('race.png', 'incoming bytes');
+    publishRace.enabled = true;
+
+    const outcome = await harness.service
+      .importMediaAsset('image', sourcePath)
+      .catch((error: unknown) => error);
+
+    expect(publishRace.destination).not.toBe('');
+    await expect(readFile(publishRace.destination)).resolves.toEqual(
+      Buffer.from('competing destination bytes'),
+    );
+    expect(outcome).toBeInstanceOf(Error);
+    expect(harness.store.listMediaAssets()).toEqual([]);
+    await expect(readFile(sourcePath)).resolves.toEqual(Buffer.from('incoming bytes'));
   });
 
   test('returns independent results when a batch contains a bad file', async () => {
@@ -517,6 +642,76 @@ describe('managed media import', () => {
 });
 
 describe('managed media deletion', () => {
+  test('rejects a failed legacy work reference through a junction alias', async () => {
+    const harness = await createHarness();
+    const { asset } = await importImage(harness);
+    const aliasDirectory = join(harness.directory, 'legacy-alias');
+    await symlink(dirname(asset.path), aliasDirectory, 'junction');
+    const aliasPath = join(aliasDirectory, basename(asset.path));
+    harness.store.addWork({
+      id: 'legacy-failed-work',
+      avatarId: null,
+      mode: 'image',
+      outputPath: null,
+      status: 'failed',
+      metadata: {
+        request: {
+          referenceImagePaths: [aliasPath],
+        } as GenerationRequest,
+      },
+    });
+
+    await expect(harness.service.deleteMediaAsset(asset.id)).rejects.toThrow(
+      /failed.*retr|retr.*failed/i,
+    );
+    expect(harness.store.findMediaAsset(asset.id)).toEqual(asset);
+    await expect(readFile(asset.path)).resolves.toEqual(
+      Buffer.from('real image bytes'),
+    );
+  });
+
+  test('rejects avatar and work references added through aliases during deletion', async () => {
+    const harness = await createHarness();
+    const { asset } = await importImage(harness);
+    const aliasDirectory = join(harness.directory, 'pending-alias');
+    await symlink(dirname(asset.path), aliasDirectory, 'junction');
+    const aliasPath = join(aliasDirectory, basename(asset.path));
+    harness.store.beginMediaAssetDeletion(asset.id);
+
+    const avatarError = (() => {
+      try {
+        harness.store.createAvatar({ name: 'Alias avatar', photoPath: aliasPath });
+        return null;
+      } catch (error) {
+        return error;
+      }
+    })();
+    const workError = (() => {
+      try {
+        addReferencingWork(
+          harness.store,
+          { ...asset, path: aliasPath },
+          'pending',
+          'alias-pending-work',
+        );
+        return null;
+      } catch (error) {
+        return error;
+      }
+    })();
+    harness.store.cancelMediaAssetDeletion(asset.id);
+
+    expect(avatarError).toBeInstanceOf(Error);
+    expect(workError).toBeInstanceOf(Error);
+    expect(String(avatarError)).toMatch(/pending.*delet/i);
+    expect(String(workError)).toMatch(/pending.*delet/i);
+    expect(harness.store.listAvatars()).toEqual([]);
+    expect(harness.store.getWork('alias-pending-work')).toBeNull();
+    await expect(readFile(asset.path)).resolves.toEqual(
+      Buffer.from('real image bytes'),
+    );
+  });
+
   test('rejects an avatar reference and keeps the database row and bytes', async () => {
     const harness = await createHarness();
     const { asset } = await importImage(harness);
@@ -651,7 +846,11 @@ describe('managed media deletion', () => {
 
   test('surfaces a delete failure and retains both the record and file', async () => {
     const harness = await createHarness({
-      deleteFile: async () => {
+      deleteFile: async (filePath) => {
+        if (basename(filePath).startsWith('.')) {
+          await rm(filePath);
+          return;
+        }
         throw new Error('forced safe delete failure');
       },
     });
@@ -672,12 +871,100 @@ describe('managed media deletion', () => {
     ).not.toThrow();
   });
 
+  test('keeps pending after file deletion loses the database completion and recovers it', async () => {
+    const harness = await createHarness({
+      deleteFile: async (filePath) => {
+        await rm(filePath);
+      },
+    });
+    const { asset } = await importImage(harness);
+    vi.spyOn(harness.store, 'completeMediaAssetDeletion').mockImplementation(() => {
+      throw new Error('forced database completion failure');
+    });
+
+    await expect(harness.service.deleteMediaAsset(asset.id)).rejects.toThrow(
+      'forced database completion failure',
+    );
+    await expect(readFile(asset.path)).rejects.toMatchObject({ code: 'ENOENT' });
+    const database = new DatabaseSync(harness.databasePath);
+    try {
+      expect(
+        database
+          .prepare('SELECT deletePending FROM media_assets WHERE id = ?')
+          .get(asset.id),
+      ).toEqual({ deletePending: 1 });
+    } finally {
+      database.close();
+    }
+
+    const restarted = restartService(harness);
+    await restarted.service.recoverPendingDeletions();
+    expect(restarted.store.findMediaAsset(asset.id)).toBeNull();
+  });
+
+  test('recovers a crashed pending deletion with its file still present', async () => {
+    const harness = await createHarness();
+    const { asset } = await importImage(harness);
+    harness.store.beginMediaAssetDeletion(asset.id);
+
+    const restarted = restartService(harness);
+    await restarted.service.recoverPendingDeletions();
+
+    expect(restarted.store.findMediaAsset(asset.id)).toEqual(asset);
+    await expect(readFile(asset.path)).resolves.toEqual(
+      Buffer.from('real image bytes'),
+    );
+    await expect(restarted.service.deleteMediaAsset(asset.id)).resolves.toBeUndefined();
+    expect(restarted.store.findMediaAsset(asset.id)).toBeNull();
+  });
+
+  test('close waits for an active safe deletion to finish', async () => {
+    let releaseDelete!: () => void;
+    let markDeleteStarted!: () => void;
+    const deleteStarted = new Promise<void>((resolve) => {
+      markDeleteStarted = resolve;
+    });
+    const deleteGate = new Promise<void>((resolve) => {
+      releaseDelete = resolve;
+    });
+    const harness = await createHarness({
+      deleteFile: async (filePath) => {
+        if (basename(filePath).startsWith('.')) {
+          await rm(filePath);
+          return;
+        }
+        markDeleteStarted();
+        await deleteGate;
+        await rm(filePath);
+      },
+    });
+    const { asset } = await importImage(harness);
+    const deletion = harness.service.deleteMediaAsset(asset.id);
+    await deleteStarted;
+
+    let closeSettled = false;
+    const closing = harness.service.close().then(() => {
+      closeSettled = true;
+    });
+    await Promise.resolve();
+    expect(closeSettled).toBe(false);
+
+    releaseDelete();
+    await Promise.all([deletion, closing]);
+    expect(closeSettled).toBe(true);
+    await expect(harness.service.close()).resolves.toBeUndefined();
+  });
+
   test.each(['avatar', 'work'] as const)(
     'rejects an interleaved new %s reference while safe deletion waits',
     async (referenceKind) => {
       let referenceError: unknown = null;
       const harness = await createHarness({
         deleteFile: async (filePath) => {
+          if (basename(filePath).startsWith('.')) {
+            await rm(filePath);
+            return;
+          }
           try {
             if (referenceKind === 'avatar') {
               harness.store.createAvatar({

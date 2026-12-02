@@ -62,6 +62,7 @@ export const DEFAULT_OUTPUT_DIRECTORY =
 export const DEFAULT_COMFYUI_BASE_URL = 'http://127.0.0.1:8188';
 
 export interface AppServices extends IpcServices {
+  assets: MediaAssetService;
   store: Store;
   llmConfig: FileLlmConfigStore;
   llm: LlmService;
@@ -567,6 +568,7 @@ export async function createAppServices(
       store,
       mediaRegistry,
     });
+    await assets.recoverPendingDeletions();
     const fileDialog = options.fileDialog ?? createTestFileDialog() ?? dialog;
     const files = new FileService({
       mediaRegistry,
@@ -933,6 +935,7 @@ export async function createAppServices(
           });
           const jobsCleanup = runCleanupStep('jobs', () => jobCoordinator!.close());
           await attempt('jobs', () => jobsCleanup);
+          await attempt('media-assets', () => assets.close());
           await attempt('speech-runtime', () => speechRuntime!.close());
           await attempt('speech-process', () => closeSpeechProcess());
           await attempt('sanmao', () => sanmao!.close());

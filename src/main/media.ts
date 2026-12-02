@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { realpath, stat } from 'node:fs/promises';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import type { Protocol, ProtocolResponse } from 'electron';
 
@@ -160,6 +160,10 @@ export class MediaRegistry {
   private async isManaged(candidate: string): Promise<boolean> {
     for (const root of this.roots) {
       try {
+        const rootStats = await lstat(root);
+        if (!rootStats.isDirectory() || rootStats.isSymbolicLink()) {
+          continue;
+        }
         if (isWithin(await realpath(root), candidate)) {
           return true;
         }

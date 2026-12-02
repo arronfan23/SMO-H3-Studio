@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   Avatar,
@@ -12,7 +13,7 @@ import type {
   WorkStatus,
   WorkUpdate,
 } from '../shared/types';
-import { isAbsolute, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
 const WORK_COLUMN_NAMES = [
   'id',
@@ -133,8 +134,20 @@ function validateMediaAssetName(value: string, label: string, maximum: number): 
 }
 
 function sameFilePath(left: string, right: string): boolean {
-  const normalizedLeft = resolve(left);
-  const normalizedRight = resolve(right);
+  const canonicalize = (path: string): string => {
+    const resolved = resolve(path);
+    try {
+      return realpathSync(resolved);
+    } catch {
+      try {
+        return join(realpathSync(dirname(resolved)), basename(resolved));
+      } catch {
+        return resolved;
+      }
+    }
+  };
+  const normalizedLeft = canonicalize(left);
+  const normalizedRight = canonicalize(right);
   return process.platform === 'win32'
     ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
     : normalizedLeft === normalizedRight;
@@ -389,6 +402,22 @@ export class Store {
       .prepare(`SELECT ${MEDIA_ASSET_COLUMNS} FROM media_assets WHERE id = ?`)
       .get(id);
     return row === undefined ? null : toMediaAsset(row);
+  }
+
+  listPendingMediaAssetDeletions(): MediaAsset[] {
+    return this.db
+      .prepare(
+        `SELECT ${MEDIA_ASSET_COLUMNS} FROM media_assets
+         WHERE deletePending = 1 ORDER BY createdAt DESC, rowid DESC`,
+      )
+      .all()
+      .map((row) => toMediaAsset(row));
+  }
+
+  isMediaAssetDeletionPending(id: string): boolean {
+    return this.db
+      .prepare('SELECT 1 AS pending FROM media_assets WHERE id = ? AND deletePending = 1')
+      .get(id) !== undefined;
   }
 
   renameMediaAsset(id: string, name: string): MediaAsset {

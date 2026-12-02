@@ -2,11 +2,11 @@ import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
 import {
+  link,
   lstat,
   mkdir,
   open,
   realpath,
-  rename,
   rm,
   stat,
   type FileHandle,
@@ -27,6 +27,7 @@ import type {
   MediaAsset,
   MediaAssetImportResult,
   MediaAssetKind,
+  NewMediaAsset,
 } from '../shared/types';
 import type { MediaRegistry } from './media';
 import type { Store } from './store';
@@ -178,6 +179,9 @@ export interface MediaAssetServiceOptions {
     | 'cancelMediaAssetDeletion'
     | 'completeMediaAssetDeletion'
     | 'createMediaAsset'
+    | 'findMediaAsset'
+    | 'isMediaAssetDeletionPending'
+    | 'listPendingMediaAssetDeletions'
     | 'listMediaAssets'
     | 'renameMediaAsset'
   >;
@@ -256,6 +260,10 @@ export class MediaAssetService {
   private readonly store: MediaAssetServiceOptions['store'];
   private readonly mediaRegistry: MediaAssetServiceOptions['mediaRegistry'];
   private readonly deleteFile: (filePath: string, managedRoot: string) => Promise<void>;
+  private readonly operations = new Set<Promise<unknown>>();
+  private readonly deletions = new Map<string, Promise<void>>();
+  private acceptingOperations = true;
+  private closePromise: Promise<void> | null = null;
 
   constructor(options: MediaAssetServiceOptions) {
     this.dataDirectory = resolve(options.dataDirectory);
@@ -273,28 +281,37 @@ export class MediaAssetService {
     return this.store.listMediaAssets(kind);
   }
 
-  async importMediaAssets(input: {
+  importMediaAssets(input: {
     kind: MediaAssetKind;
     filePaths: string[];
   }): Promise<MediaAssetImportResult[]> {
-    const results: MediaAssetImportResult[] = [];
-    for (const sourcePath of input.filePaths) {
-      try {
-        const result = await this.importMediaAsset(input.kind, sourcePath);
-        results.push({ ...result, sourcePath, error: null });
-      } catch (error) {
-        results.push({
-          asset: null,
-          sourcePath,
-          error: errorMessage(error),
-          duplicate: false,
-        });
+    return this.runOperation(async () => {
+      const results: MediaAssetImportResult[] = [];
+      for (const sourcePath of input.filePaths) {
+        try {
+          const result = await this.performImportMediaAsset(input.kind, sourcePath);
+          results.push({ ...result, sourcePath, error: null });
+        } catch (error) {
+          results.push({
+            asset: null,
+            sourcePath,
+            error: errorMessage(error),
+            duplicate: false,
+          });
+        }
       }
-    }
-    return results;
+      return results;
+    });
   }
 
-  async importMediaAsset(
+  importMediaAsset(
+    kind: MediaAssetKind,
+    sourcePath: string,
+  ): Promise<{ asset: MediaAsset; duplicate: boolean }> {
+    return this.runOperation(() => this.performImportMediaAsset(kind, sourcePath));
+  }
+
+  private async performImportMediaAsset(
     kind: MediaAssetKind,
     sourcePath: string,
   ): Promise<{ asset: MediaAsset; duplicate: boolean }> {
@@ -310,25 +327,55 @@ export class MediaAssetService {
     return this.store.renameMediaAsset(id, name);
   }
 
-  async deleteMediaAsset(id: string): Promise<void> {
-    const asset = this.store.beginMediaAssetDeletion(id);
-    try {
-      const managedFile = await this.validateManagedFile(asset);
-      if (managedFile !== null) {
-        await this.removeManagedFile(managedFile.path, managedFile.root);
+  deleteMediaAsset(id: string): Promise<void> {
+    const existing = this.deletions.get(id);
+    if (existing !== undefined) return existing;
+    const operation = this.runOperation(() => this.performDeleteMediaAsset(id));
+    this.deletions.set(id, operation);
+    const clear = (): void => {
+      if (this.deletions.get(id) === operation) this.deletions.delete(id);
+    };
+    operation.then(clear, clear);
+    return operation;
+  }
+
+  recoverPendingDeletions(): Promise<void> {
+    return this.runOperation(async () => {
+      const errors: unknown[] = [];
+      for (const asset of this.store.listPendingMediaAssetDeletions()) {
+        try {
+          await this.reconcilePendingDeletion(asset);
+        } catch (error) {
+          errors.push(error);
+        }
       }
-      this.store.completeMediaAssetDeletion(id);
-    } catch (error) {
-      try {
-        this.store.cancelMediaAssetDeletion(id);
-      } catch (cancelError) {
-        throw new AggregateError(
-          [error, cancelError],
-          `${errorMessage(error)}; clearing the media deletion marker also failed`,
-        );
+      if (errors.length > 0) {
+        throw new AggregateError(errors, 'Media asset deletion recovery failed');
       }
-      throw error;
-    }
+    });
+  }
+
+  close(): Promise<void> {
+    if (this.closePromise !== null) return this.closePromise;
+    this.acceptingOperations = false;
+    const pending = (async () => {
+      const results = await Promise.allSettled([...this.operations]);
+      const errors = results
+        .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+        .map((result) => result.reason as unknown);
+      if (errors.length > 0) {
+        throw new AggregateError(errors, 'Media asset service close failed');
+      }
+    })();
+    this.closePromise = pending;
+    pending.then(
+      () => undefined,
+      () => {
+        this.acceptingOperations = true;
+        this.closePromise = null;
+      },
+    );
+    return pending;
   }
 
   private async openAuthorizedSource(
@@ -414,54 +461,34 @@ export class MediaAssetService {
         throw new Error('Managed media copy size does not match the source bytes');
       }
       const sha256 = hash.digest('hex');
-      const duplicate = this.store
-        .listMediaAssets(kind)
-        .find((asset) => asset.sha256 === sha256);
-      if (duplicate !== undefined) {
+      const duplicate = await this.resolveReusableDuplicate(kind, sha256);
+      if (duplicate !== null) {
         await this.removeManagedFile(temporary, managedRoot);
         return { asset: duplicate, duplicate: true };
       }
 
-      const existing = await lstat(destination).catch(
-        (error: NodeJS.ErrnoException) => {
-          if (error.code === 'ENOENT') return null;
-          throw error;
-        },
-      );
-      if (existing !== null) {
-        throw new Error('Managed media destination already exists');
-      }
-      await rename(temporary, destination);
+      await link(temporary, destination);
       destinationCreated = true;
+      await this.removeManagedFile(temporary, managedRoot);
       const name = basename(
         source.originalName,
         extname(source.originalName),
       );
-      try {
-        const asset = this.store.createMediaAsset({
-          id,
-          kind,
-          name,
-          originalName: source.originalName,
-          path: destination,
-          extension: source.extension,
-          sizeBytes: copiedBytes,
-          sha256,
-        });
-        return { asset, duplicate: false };
-      } catch (error) {
-        if (/UNIQUE constraint failed: media_assets/i.test(errorMessage(error))) {
-          const racedDuplicate = this.store
-            .listMediaAssets(kind)
-            .find((candidate) => candidate.sha256 === sha256);
-          if (racedDuplicate !== undefined) {
-            await this.removeManagedFile(destination, managedRoot);
-            destinationCreated = false;
-            return { asset: racedDuplicate, duplicate: true };
-          }
-        }
-        throw error;
+      const result = await this.createWithConflictResolution({
+        id,
+        kind,
+        name,
+        originalName: source.originalName,
+        path: destination,
+        extension: source.extension,
+        sizeBytes: copiedBytes,
+        sha256,
+      });
+      if (result.duplicate) {
+        await this.removeManagedFile(destination, managedRoot);
+        destinationCreated = false;
       }
+      return result;
     } catch (error) {
       const cleanupResults = await Promise.allSettled([
         this.removeManagedFile(temporary, managedRoot),
@@ -480,6 +507,140 @@ export class MediaAssetService {
       }
       throw error;
     }
+  }
+
+  private runOperation<T>(operation: () => Promise<T>): Promise<T> {
+    if (!this.acceptingOperations) {
+      return Promise.reject(new Error('Media asset service is closing'));
+    }
+    const pending = Promise.resolve().then(operation);
+    this.operations.add(pending);
+    const settled = (): void => {
+      this.operations.delete(pending);
+    };
+    pending.then(settled, settled);
+    return pending;
+  }
+
+  private async performDeleteMediaAsset(id: string): Promise<void> {
+    if (this.store.isMediaAssetDeletionPending(id)) {
+      const pending = this.store.findMediaAsset(id);
+      if (pending === null) throw new Error(`Media asset not found: ${id}`);
+      await this.reconcilePendingDeletion(pending);
+      if (this.store.findMediaAsset(id) === null) return;
+    }
+
+    const asset = this.store.beginMediaAssetDeletion(id);
+    let managedFile: { path: string; root: string } | null;
+    try {
+      managedFile = await this.validateManagedFile(asset);
+    } catch (error) {
+      return this.failDeletionAndCancel(id, error);
+    }
+    if (managedFile === null) {
+      this.store.completeMediaAssetDeletion(id);
+      return;
+    }
+
+    try {
+      await this.removeManagedFile(managedFile.path, managedFile.root);
+    } catch (error) {
+      let remaining: { path: string; root: string } | null | undefined;
+      try {
+        remaining = await this.validateManagedFile(asset);
+      } catch {
+        remaining = undefined;
+      }
+      if (remaining) {
+        await this.failDeletionAndCancel(id, error);
+      }
+      // A missing file may already be deleted; an unknown state must not be
+      // cleared either. Both remain pending for the next reconciliation.
+      throw error;
+    }
+
+    const remaining = await this.validateManagedFile(asset);
+    if (remaining !== null) {
+      await this.failDeletionAndCancel(
+        id,
+        new Error('Managed media file still exists after safe deletion'),
+      );
+    }
+    // Once the bytes are gone, a database failure deliberately leaves the
+    // marker intact. Startup recovery will complete this record exactly once.
+    this.store.completeMediaAssetDeletion(id);
+  }
+
+  private async reconcilePendingDeletion(asset: MediaAsset): Promise<void> {
+    const managedFile = await this.validateManagedFile(asset);
+    if (managedFile === null) {
+      this.store.completeMediaAssetDeletion(asset.id);
+    } else {
+      this.store.cancelMediaAssetDeletion(asset.id);
+    }
+  }
+
+  private async failDeletionAndCancel(id: string, cause: unknown): Promise<never> {
+    try {
+      this.store.cancelMediaAssetDeletion(id);
+    } catch (cancelError) {
+      throw new AggregateError(
+        [cause, cancelError],
+        `${errorMessage(cause)}; clearing the media deletion marker also failed`,
+      );
+    }
+    throw cause;
+  }
+
+  private async resolveReusableDuplicate(
+    kind: MediaAssetKind,
+    sha256: string,
+  ): Promise<MediaAsset | null> {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const candidates = this.store
+        .listMediaAssets(kind)
+        .filter((asset) => asset.sha256 === sha256);
+      const reusable = candidates.find(
+        (asset) => !this.store.isMediaAssetDeletionPending(asset.id),
+      );
+      if (reusable !== undefined) return reusable;
+      const pending = candidates.find(
+        (asset) => this.store.isMediaAssetDeletionPending(asset.id),
+      );
+      if (pending === undefined) return null;
+      await this.settlePendingDeletion(pending.id);
+    }
+    throw new Error('Could not settle a pending duplicate media asset');
+  }
+
+  private async settlePendingDeletion(id: string): Promise<void> {
+    const active = this.deletions.get(id);
+    if (active !== undefined) {
+      await active.catch(() => undefined);
+    }
+    if (this.store.isMediaAssetDeletionPending(id)) {
+      const asset = this.store.findMediaAsset(id);
+      if (asset !== null) await this.reconcilePendingDeletion(asset);
+    }
+  }
+
+  private async createWithConflictResolution(
+    input: NewMediaAsset,
+  ): Promise<{ asset: MediaAsset; duplicate: boolean }> {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        return { asset: this.store.createMediaAsset(input), duplicate: false };
+      } catch (error) {
+        lastError = error;
+        if (!/UNIQUE constraint failed: media_assets/i.test(errorMessage(error))) {
+          throw error;
+        }
+        const duplicate = await this.resolveReusableDuplicate(input.kind, input.sha256);
+        if (duplicate !== null) return { asset: duplicate, duplicate: true };
+      }
+    }
+    throw lastError ?? new Error('Could not resolve a media asset import conflict');
   }
 
   private async prepareManagedRoot(kind: MediaAssetKind): Promise<string> {

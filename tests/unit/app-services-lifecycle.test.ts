@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -67,6 +67,65 @@ afterEach(async () => {
 });
 
 describe('AppServices lifecycle', () => {
+  test.each([
+    { scenario: 'file was deleted', filePresent: false },
+    { scenario: 'file remains', filePresent: true },
+  ])('recovers a startup pending deletion when the $scenario', async ({ filePresent }) => {
+    const dataDirectory = await useDataDirectory();
+    const id = filePresent ? 'startup-present' : 'startup-missing';
+    const assetPath = join(dataDirectory, 'assets', 'images', `${id}.png`);
+    await mkdir(join(dataDirectory, 'assets', 'images'), { recursive: true });
+    if (filePresent) await writeFile(assetPath, 'startup asset bytes');
+    const store = new Store(join(dataDirectory, 'studio.sqlite'));
+    const asset = store.createMediaAsset({
+      id,
+      kind: 'image',
+      name: id,
+      originalName: `${id}.png`,
+      path: assetPath,
+      extension: '.png',
+      sizeBytes: 18,
+      sha256: filePresent ? 'd'.repeat(64) : 'e'.repeat(64),
+    });
+    store.beginMediaAssetDeletion(id);
+    store.close();
+
+    const services = await createAppServices({ dataDirectory });
+    try {
+      if (filePresent) {
+        expect(services.assets.listMediaAssets()).toEqual([asset]);
+        await expect(services.assets.deleteMediaAsset(id)).resolves.toBeUndefined();
+        expect(services.assets.listMediaAssets()).toEqual([]);
+      } else {
+        expect(services.assets.listMediaAssets()).toEqual([]);
+      }
+    } finally {
+      await services.close();
+    }
+  });
+
+  test('close waits for the asset service before closing Store', async () => {
+    const dataDirectory = await useDataDirectory();
+    const services = await createAppServices({ dataDirectory });
+    cleanups.push(() => services.close());
+    let releaseAssets!: () => void;
+    const assetsGate = new Promise<void>((resolve) => {
+      releaseAssets = resolve;
+    });
+    const assetsClose = vi
+      .spyOn(services.assets, 'close')
+      .mockImplementation(() => assetsGate);
+    const storeClose = vi.spyOn(services.store, 'close');
+
+    const closing = services.close();
+    await vi.waitFor(() => expect(assetsClose).toHaveBeenCalledTimes(1));
+    expect(storeClose).not.toHaveBeenCalled();
+
+    releaseAssets();
+    await closing;
+    expect(storeClose).toHaveBeenCalledTimes(1);
+  });
+
   test('authorizes managed assets for media URLs immediately and after reopening', async () => {
     const dataDirectory = await useDataDirectory();
     const source = join(dataDirectory, 'source.png');
