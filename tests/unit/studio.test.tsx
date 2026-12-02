@@ -19,6 +19,7 @@ import type {
   Avatar,
   LongAudioPhase,
   LongAudioWorkMetadata,
+  MediaAsset,
   SpeechCapabilities,
   Work,
 } from '../../src/shared/types';
@@ -29,6 +30,19 @@ const avatar: Avatar = {
   name: '薄荷主播',
   photoPath: 'G:\\SMO-H3-Data\\avatars\\avatar-1.png',
   createdAt: '2026-10-26T08:00:00.000Z',
+};
+
+const managedImageAsset: MediaAsset = {
+  id: 'asset-image-1',
+  kind: 'image',
+  name: '素材主图',
+  originalName: 'good.png',
+  path: 'G:\\SMO-H3-Data\\assets\\images\\asset-image-1.png',
+  extension: '.png',
+  sizeBytes: 1024,
+  sha256: 'asset-image-hash',
+  createdAt: '2026-11-22T08:00:00.000Z',
+  updatedAt: '2026-11-22T08:00:00.000Z',
 };
 
 function createWork(overrides: Partial<Work>): Work {
@@ -103,6 +117,7 @@ function createSmoMock() {
   return {
     app: { getVersion: vi.fn() },
     avatars: { list: vi.fn(), create: vi.fn(), update: vi.fn(), delete: vi.fn() },
+    assets: { list: vi.fn(), import: vi.fn(), rename: vi.fn(), delete: vi.fn() },
     jobs: { start: vi.fn(), retry: vi.fn(), cancel: vi.fn(), getState: vi.fn() },
     speech: { getCapabilities: vi.fn() },
     components: { getState: vi.fn(), restore: vi.fn(), install: vi.fn(), cancel: vi.fn() },
@@ -202,6 +217,13 @@ beforeEach(() => {
   smo.avatars.create.mockRejectedValue(new Error('Unexpected avatar creation'));
   smo.avatars.update.mockRejectedValue(new Error('Unexpected avatar rename'));
   smo.avatars.delete.mockRejectedValue(new Error('Unexpected avatar deletion'));
+  smo.assets.list.mockResolvedValue([]);
+  smo.assets.import.mockResolvedValue([]);
+  smo.assets.rename.mockImplementation(async ({ name }: { name: string }) => ({
+    ...managedImageAsset,
+    name,
+  }));
+  smo.assets.delete.mockResolvedValue({ id: managedImageAsset.id });
   smo.files.selectImage.mockResolvedValue(null);
   smo.files.selectAudio.mockResolvedValue(null);
   smo.files.mediaUrl.mockImplementation(async (path: string) =>
@@ -373,6 +395,155 @@ describe('SMO.H3 Studio navigation and avatars', () => {
       fireEvent.click(studioModeButton('视频'));
       expect(textVideoField('原始文字')).toHaveValue('切换模块后保留这段草稿');
     }
+  });
+
+  test('数字资产目录位于三脚猫之后，并且父项只展开、子项导航', async () => {
+    await renderStudio();
+
+    const navigation = screen.getByRole('navigation', { name: '主导航' });
+    const topLevelLabels = Array.from(navigation.children).map((child) => {
+      const button = child.matches('button') ? child : child.querySelector(':scope > button');
+      return button?.textContent;
+    });
+    expect(topLevelLabels).toEqual(['制作台', '三脚猫', '数字资产', '我的作品', '设置']);
+
+    const parent = within(navigation).getByRole('button', { name: '数字资产', exact: true });
+    const group = within(navigation).getByRole('group', { name: '数字资产类型' });
+    expect(parent).toHaveAttribute('aria-expanded', 'true');
+    expect(parent).toHaveAttribute('aria-controls', 'media-asset-navigation');
+    expect(within(group).getAllByRole('button').map((button) => button.textContent)).toEqual([
+      '数字模特',
+      '图像素材',
+      '音频素材',
+    ]);
+
+    const imageButton = within(group).getByRole('button', { name: '图像素材' });
+    imageButton.focus();
+    fireEvent.click(imageButton);
+    expect(await screen.findByRole('heading', { name: '图像素材' })).toBeInTheDocument();
+    expect(parent).toHaveAttribute('aria-current', 'page');
+    expect(imageButton).toHaveAttribute('aria-current', 'page');
+    expect(imageButton).toHaveFocus();
+
+    parent.focus();
+    fireEvent.click(parent);
+    expect(parent).toHaveFocus();
+    expect(parent).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByRole('heading', { name: '图像素材' })).toBeInTheDocument();
+    expect(document.getElementById('media-asset-navigation')).not.toBeVisible();
+    expect(imageButton).toHaveAttribute('tabindex', '-1');
+
+    fireEvent.click(parent);
+    fireEvent.click(within(navigation).getByRole('button', { name: '音频素材' }));
+    expect(await screen.findByRole('heading', { name: '音频素材' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '音频素材' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    );
+  });
+
+  test('制作台和数字资产目录共用方向键、Home/End 与折叠焦点规则', async () => {
+    await renderStudio();
+
+    const directories = [
+      {
+        parent: '制作台',
+        children: ['语音', '图像', '视频'],
+        groupId: 'studio-mode-navigation',
+      },
+      {
+        parent: '数字资产',
+        children: ['数字模特', '图像素材', '音频素材'],
+        groupId: 'media-asset-navigation',
+      },
+    ];
+
+    for (const directory of directories) {
+      const navigation = screen.getByRole('navigation', { name: '主导航' });
+      const parent = within(navigation).getByRole('button', {
+        name: directory.parent,
+        exact: true,
+      });
+      const children = directory.children.map((name) =>
+        within(navigation).getByRole('button', { name, exact: true }),
+      );
+      const last = children[children.length - 1];
+
+      parent.focus();
+      fireEvent.keyDown(parent, { key: 'ArrowUp' });
+      expect(last).toHaveFocus();
+      fireEvent.keyDown(last, { key: 'Home' });
+      expect(parent).toHaveFocus();
+      fireEvent.keyDown(parent, { key: 'ArrowDown' });
+      expect(children[0]).toHaveFocus();
+      fireEvent.keyDown(children[0], { key: 'ArrowDown' });
+      expect(children[1]).toHaveFocus();
+      fireEvent.keyDown(children[1], { key: 'End' });
+      expect(last).toHaveFocus();
+      fireEvent.keyDown(last, { key: 'ArrowUp' });
+      expect(children[1]).toHaveFocus();
+
+      parent.focus();
+      fireEvent.click(parent);
+      expect(parent).toHaveFocus();
+      expect(parent).toHaveAttribute('aria-expanded', 'false');
+      expect(document.getElementById(directory.groupId)).not.toBeVisible();
+      for (const child of children) expect(child).toHaveAttribute('tabindex', '-1');
+      fireEvent.click(parent);
+      expect(parent).toHaveAttribute('aria-expanded', 'true');
+    }
+  });
+
+  test('素材页与制作台往返保留制作草稿和素材搜索草稿', async () => {
+    await renderStudio();
+    fireEvent.change(textVideoField('原始文字'), {
+      target: { value: '往返素材页后保留的制作草稿' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '图像素材' }));
+    const search = await screen.findByRole('textbox', { name: '搜索图像素材' });
+    fireEvent.change(search, { target: { value: '未完成的搜索' } });
+
+    fireEvent.click(studioModeButton('视频'));
+    expect(textVideoField('原始文字')).toHaveValue('往返素材页后保留的制作草稿');
+    fireEvent.click(screen.getByRole('button', { name: '图像素材' }));
+    expect(screen.getByRole('textbox', { name: '搜索图像素材' })).toBe(search);
+    expect(search).toHaveValue('未完成的搜索');
+  });
+
+  test('App 逐项授权拖放文件，合法素材继续导入并刷新统一列表', async () => {
+    smo.assets.list.mockResolvedValueOnce([]).mockResolvedValue([managedImageAsset]);
+    smo.files.authorizeDroppedImage.mockImplementation(async (file: { name: string }) => {
+      if (file.name === 'bad.txt') throw new Error('Unsupported image extension: .txt');
+      return `G:\\dropped\\${file.name}`;
+    });
+    smo.assets.import.mockResolvedValue([
+      {
+        asset: managedImageAsset,
+        sourcePath: 'G:\\dropped\\good.png',
+        error: null,
+        duplicate: false,
+      },
+    ]);
+    await renderStudio();
+    fireEvent.click(screen.getByRole('button', { name: '图像素材' }));
+
+    const good = new File(['good'], 'good.png', { type: 'image/png' });
+    const bad = new File(['bad'], 'bad.txt', { type: 'text/plain' });
+    fireEvent.drop(await screen.findByRole('group', { name: '图像素材拖放区' }), {
+      dataTransfer: { files: [good, bad] },
+    });
+
+    await waitFor(() =>
+      expect(smo.assets.import).toHaveBeenCalledWith({
+        kind: 'image',
+        filePaths: ['G:\\dropped\\good.png'],
+      }),
+    );
+    expect(smo.files.authorizeDroppedImage).toHaveBeenCalledTimes(2);
+    expect(await screen.findByRole('alert')).toHaveTextContent('bad.txt');
+    expect(await screen.findByText(managedImageAsset.name)).toBeInTheDocument();
+    expect(smo.assets.list).toHaveBeenCalledTimes(2);
   });
 
   test('offers a real creation entry when no avatar exists', async () => {
