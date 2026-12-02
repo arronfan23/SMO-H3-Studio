@@ -3,12 +3,27 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import '@testing-library/jest-dom/vitest';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { SmoApi } from '../../src/shared/ipc';
+import type { MediaAsset } from '../../src/shared/types';
 import { ReferenceImagePicker } from '../../src/renderer/ReferenceImagePicker';
 
 const files = {
   selectImage: vi.fn(),
   authorizeDroppedImage: vi.fn(),
   mediaUrl: vi.fn(),
+};
+const listAssets = vi.fn();
+
+const managedImage: MediaAsset = {
+  id: 'library-image-1',
+  kind: 'image',
+  name: '素材参考图',
+  originalName: 'library-reference.png',
+  path: 'G:\\SMO-H3-Data\\assets\\images\\library-reference.png',
+  extension: '.png',
+  sizeBytes: 1024,
+  sha256: 'library-reference-hash',
+  createdAt: '2026-11-22T08:00:00.000Z',
+  updatedAt: '2026-11-22T08:00:00.000Z',
 };
 
 function deferred<T>() {
@@ -83,7 +98,8 @@ function imageFile(name: string): File {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  window.smo = { files } as unknown as SmoApi;
+  window.smo = { files, assets: { list: listAssets } } as unknown as SmoApi;
+  listAssets.mockResolvedValue([managedImage]);
   files.selectImage.mockResolvedValue(null);
   files.authorizeDroppedImage.mockImplementation(
     async (file: { name: string }) => `G:\\dropped\\${file.name}`,
@@ -98,6 +114,54 @@ afterEach(() => {
 });
 
 describe('ReferenceImagePicker', () => {
+  test('adds a managed library image without replacing existing references', async () => {
+    const { changes } = renderPicker({ initialPaths: ['G:\\refs\\existing.png'], max: 4 });
+
+    fireEvent.click(screen.getByRole('button', { name: '从素材库选择' }));
+    const dialog = await screen.findByRole('dialog', { name: '选择图像素材' });
+    fireEvent.click(within(dialog).getByRole('button', { name: `选择 ${managedImage.name}` }));
+
+    expect(await screen.findByText(managedImage.originalName)).toBeInTheDocument();
+    expect(changes).toEqual([['G:\\refs\\existing.png', managedImage.path]]);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(files.selectImage).not.toHaveBeenCalled();
+    expect(screen.getByText('existing.png')).toBeInTheDocument();
+  });
+
+  test('closing and reopening the library preserves the reference-image draft', async () => {
+    const { changes } = renderPicker({ initialPaths: ['G:\\refs\\draft.png'], max: 4 });
+
+    fireEvent.click(screen.getByRole('button', { name: '从素材库选择' }));
+    const dialog = await screen.findByRole('dialog', { name: '选择图像素材' });
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.getByText('draft.png')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '从素材库选择' }));
+    expect(await screen.findByRole('dialog', { name: '选择图像素材' })).toBeInTheDocument();
+    expect(screen.getByText('draft.png')).toBeInTheDocument();
+    expect(changes).toEqual([]);
+  });
+
+  test('deduplicates a managed path already present in the references', async () => {
+    const { changes } = renderPicker({ initialPaths: [managedImage.path], max: 4 });
+
+    fireEvent.click(screen.getByRole('button', { name: '从素材库选择' }));
+    const dialog = await screen.findByRole('dialog', { name: '选择图像素材' });
+    fireEvent.click(within(dialog).getByRole('button', { name: `选择 ${managedImage.name}` }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('重复');
+    expect(changes).toEqual([]);
+    expect(screen.getAllByText(managedImage.originalName)).toHaveLength(1);
+  });
+
+  test('disables library selection at the configured max', async () => {
+    renderPicker({ initialPaths: ['G:\\refs\\one.png', 'G:\\refs\\two.png'], max: 2 });
+
+    expect(screen.getByRole('button', { name: '从素材库选择' })).toBeDisabled();
+    expect(listAssets).not.toHaveBeenCalled();
+  });
+
   test('adds dialog selections one at a time up to a configurable max of 4', async () => {
     let selection = 0;
     files.selectImage.mockImplementation(async () => {

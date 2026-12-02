@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react';
-import { FileAudio, X } from 'lucide-react';
+import { FileAudio, Library, X } from 'lucide-react';
+import { MediaAssetPickerDialog } from './MediaAssetPickerDialog';
 import { errorMessage, fileName } from './ui';
 
 const DROPPED_AUDIO_EXTENSIONS = new Set(['wav', 'mp3', 'flac', 'ogg', 'm4a']);
@@ -16,6 +17,7 @@ export function AudioInput({
   onError: (message: string | null) => void;
 }) {
   const [selecting, setSelecting] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
   const [dropActive, setDropActive] = useState(false);
   const mountedRef = useRef(true);
   const operationIdRef = useRef(0);
@@ -67,6 +69,15 @@ export function AudioInput({
     onError(null);
   };
 
+  const selectLibraryAudio = (selected: string): void => {
+    if (disabledRef.current) return;
+    operationIdRef.current += 1;
+    setSelecting(false);
+    setDropActive(false);
+    onError(null);
+    onSelected(selected);
+  };
+
   const handleDrop = (event: DragEvent<HTMLDivElement>): void => {
     event.preventDefault();
     setDropActive(false);
@@ -112,15 +123,29 @@ export function AudioInput({
 
   return (
     <div className="audio-input">
-      <button
-        className="button button-secondary"
-        type="button"
-        onClick={() => void selectAudio()}
-        disabled={disabled || selecting}
-      >
-        <FileAudio size={16} aria-hidden="true" />
-        {selecting ? '正在选择…' : '选择音频'}
-      </button>
+      <div className="audio-input-actions">
+        <button
+          className="button button-secondary"
+          type="button"
+          onClick={() => void selectAudio()}
+          disabled={disabled || selecting}
+        >
+          <FileAudio size={16} aria-hidden="true" />
+          {selecting ? '正在选择…' : '选择音频'}
+        </button>
+        <button
+          className="button button-secondary"
+          type="button"
+          onClick={() => {
+            onError(null);
+            setLibraryOpen(true);
+          }}
+          disabled={disabled || selecting}
+        >
+          <Library size={16} aria-hidden="true" />
+          从素材库选择
+        </button>
+      </div>
       <div
         className="audio-dropzone"
         role="group"
@@ -159,6 +184,13 @@ export function AudioInput({
           </div>
         )}
       </div>
+      {libraryOpen && (
+        <MediaAssetPickerDialog
+          kind="audio"
+          onSelect={selectLibraryAudio}
+          onClose={() => setLibraryOpen(false)}
+        />
+      )}
     </div>
   );
 }

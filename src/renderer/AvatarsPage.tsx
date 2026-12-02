@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react';
-import { ImagePlus, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { ImagePlus, Library, Pencil, Plus, Trash2, X } from 'lucide-react';
 import type { Avatar } from '../shared/types';
 import { AvatarImage } from './AvatarImage';
+import { MediaAssetPickerDialog } from './MediaAssetPickerDialog';
 import { useMediaUrl } from './useMediaUrl';
 import { errorMessage, fileName } from './ui';
 
@@ -30,6 +31,7 @@ export function AvatarsPage({
   const [name, setName] = useState('');
   const [photoPath, setPhotoPath] = useState<string | null>(null);
   const [selecting, setSelecting] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
   const [authorizing, setAuthorizing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -120,6 +122,16 @@ export function AvatarsPage({
     setAuthorizing(false);
     setPhotoPath(null);
     setError(null);
+  };
+
+  const selectLibraryPhoto = (selected: string): void => {
+    if (saving) return;
+    photoRequestRef.current += 1;
+    setSelecting(false);
+    setAuthorizing(false);
+    setPhotoPath(selected);
+    setError(null);
+    setNotice(null);
   };
 
   const handlePhotoDrop = (event: DragEvent<HTMLDivElement>): void => {
@@ -263,10 +275,24 @@ export function AvatarsPage({
               onChange={(event) => setName(event.target.value)}
             />
           </div>
-          <button className="button button-secondary" type="button" onClick={() => void selectPhoto()} disabled={selecting || saving}>
-            <ImagePlus size={16} aria-hidden="true" />
-            {selecting ? '正在选择…' : '选择照片'}
-          </button>
+          <div className="avatar-photo-actions">
+            <button className="button button-secondary" type="button" onClick={() => void selectPhoto()} disabled={selecting || saving}>
+              <ImagePlus size={16} aria-hidden="true" />
+              {selecting ? '正在选择…' : '选择照片'}
+            </button>
+            <button
+              className="button button-secondary"
+              type="button"
+              disabled={selecting || saving}
+              onClick={() => {
+                setError(null);
+                setLibraryOpen(true);
+              }}
+            >
+              <Library size={16} aria-hidden="true" />
+              从素材库选择
+            </button>
+          </div>
           <div
             className="avatar-preview"
             role="group"
@@ -430,6 +456,13 @@ export function AvatarsPage({
             </div>
           </div>
         </div>
+      )}
+      {libraryOpen && (
+        <MediaAssetPickerDialog
+          kind="image"
+          onSelect={selectLibraryPhoto}
+          onClose={() => setLibraryOpen(false)}
+        />
       )}
     </div>
   );

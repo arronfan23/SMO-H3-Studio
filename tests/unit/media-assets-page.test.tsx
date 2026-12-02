@@ -37,6 +37,27 @@ const audioAsset: MediaAsset = {
   updatedAt: '2026-11-21T09:30:00.000Z',
 };
 
+const listAssets = vi.fn();
+const assetPickerModulePath = '../../src/renderer/MediaAssetPickerDialog';
+
+async function renderAssetPicker({
+  kind = 'image',
+  onSelect = vi.fn(),
+  onClose = vi.fn(),
+}: {
+  kind?: MediaAssetKind;
+  onSelect?: ReturnType<typeof vi.fn>;
+  onClose?: ReturnType<typeof vi.fn>;
+} = {}) {
+  const { MediaAssetPickerDialog } = await import(
+    /* @vite-ignore */ assetPickerModulePath
+  );
+  const view = render(
+    <MediaAssetPickerDialog kind={kind} onSelect={onSelect} onClose={onClose} />,
+  );
+  return { ...view, onSelect, onClose };
+}
+
 function importResult(overrides: Partial<MediaAssetImportResult>): MediaAssetImportResult {
   return {
     asset: imageAsset,
@@ -74,11 +95,13 @@ function renderPage({
 beforeEach(() => {
   vi.clearAllMocks();
   window.smo = {
+    assets: { list: listAssets },
     files: {
       mediaUrl: vi.fn(async (path: string) => `smo-media://media/${encodeURIComponent(path)}`),
       openFolder: vi.fn().mockResolvedValue(undefined),
     },
   } as unknown as SmoApi;
+  listAssets.mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -331,5 +354,106 @@ describe('MediaAssetsPage', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('导入服务不可用');
     expect(onImport).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('MediaAssetPickerDialog', () => {
+  test('filters the real asset list by kind and searches names case-insensitively', async () => {
+    const scene = { ...imageAsset, id: 'image-2', name: 'Scene Background' };
+    listAssets.mockResolvedValue([imageAsset, scene, audioAsset]);
+    await renderAssetPicker();
+
+    expect(await screen.findByText(imageAsset.name)).toBeInTheDocument();
+    expect(listAssets).toHaveBeenCalledWith({ kind: 'image' });
+    expect(screen.queryByText(audioAsset.name)).not.toBeInTheDocument();
+
+    const search = screen.getByRole('textbox', { name: '搜索图像素材' });
+    fireEvent.change(search, { target: { value: 'scene' } });
+    expect(screen.queryByText(imageAsset.name)).not.toBeInTheDocument();
+    expect(screen.getByText(scene.name)).toBeInTheDocument();
+
+    fireEvent.change(search, { target: { value: '没有这个名字' } });
+    expect(screen.getByText('没有匹配的图像素材')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '清除搜索' }));
+    expect(search).toHaveValue('');
+    expect(screen.getByText(imageAsset.name)).toBeInTheDocument();
+  });
+
+  test('previews an image and returns its managed path for one selection', async () => {
+    listAssets.mockResolvedValue([imageAsset]);
+    const { onSelect, onClose } = await renderAssetPicker();
+
+    expect(await screen.findByRole('img', { name: imageAsset.name })).toHaveAttribute(
+      'src',
+      `smo-media://media/${encodeURIComponent(imageAsset.path)}`,
+    );
+    fireEvent.click(screen.getByRole('button', { name: `选择 ${imageAsset.name}` }));
+
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith(imageAsset.path);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test('uses a native audio player for listening and returns the selected audio path', async () => {
+    listAssets.mockResolvedValue([imageAsset, audioAsset]);
+    const { onSelect } = await renderAssetPicker({ kind: 'audio' });
+
+    const audio = await screen.findByLabelText(`试听 ${audioAsset.name}`);
+    expect(audio).toHaveAttribute('controls');
+    expect(audio).toHaveAttribute(
+      'src',
+      `smo-media://media/${encodeURIComponent(audioAsset.path)}`,
+    );
+    expect(screen.queryByText(imageAsset.name)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: `选择 ${audioAsset.name}` }));
+    expect(onSelect).toHaveBeenCalledWith(audioAsset.path);
+  });
+
+  test('shows a genuine empty library with an import entry and no fake choices', async () => {
+    listAssets.mockResolvedValue([audioAsset]);
+    const { onSelect, onClose } = await renderAssetPicker();
+
+    expect(await screen.findByText('暂无图像素材')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^选择 / })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '先去导入素材' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  test('focuses search on open and closes with Escape', async () => {
+    listAssets.mockResolvedValue([imageAsset]);
+    const { onClose } = await renderAssetPicker();
+
+    const search = await screen.findByRole('textbox', { name: '搜索图像素材' });
+    await waitFor(() => expect(search).toHaveFocus());
+    fireEvent.keyDown(screen.getByRole('dialog', { name: '选择图像素材' }), {
+      key: 'Escape',
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test('keeps forward and reverse Tab navigation inside the modal', async () => {
+    listAssets.mockResolvedValue([imageAsset]);
+    await renderAssetPicker();
+
+    const dialog = screen.getByRole('dialog', { name: '选择图像素材' });
+    const close = within(dialog).getByRole('button', { name: '关闭素材选择器' });
+    const cancel = within(dialog).getByRole('button', { name: '取消' });
+    cancel.focus();
+    fireEvent.keyDown(dialog, { key: 'Tab' });
+    expect(close).toHaveFocus();
+
+    fireEvent.keyDown(dialog, { key: 'Tab', shiftKey: true });
+    expect(cancel).toHaveFocus();
+  });
+
+  test('surfaces an asset-list failure without presenting an empty library', async () => {
+    listAssets.mockRejectedValue(new Error('素材数据库不可用'));
+    await renderAssetPicker();
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('素材数据库不可用');
+    expect(screen.queryByText('暂无图像素材')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^选择 / })).not.toBeInTheDocument();
   });
 });

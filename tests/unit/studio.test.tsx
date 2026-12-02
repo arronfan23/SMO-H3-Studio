@@ -1267,6 +1267,112 @@ describe('SMO.H3 Studio navigation and avatars', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('该模特已有作品，无法删除');
     expect(screen.getByRole('dialog', { name: '删除模特' })).toBeInTheDocument();
   });
+
+  test('creates an avatar from a managed image and keeps the name draft when the picker closes', async () => {
+    smo.avatars.list.mockResolvedValue([]);
+    smo.assets.list.mockImplementation(async (input?: { kind?: 'image' | 'audio' }) =>
+      input?.kind === 'image' ? [managedImageAsset] : [],
+    );
+    smo.avatars.create.mockImplementation(async ({ name, photoPath }: { name: string; photoPath: string }) => ({
+      ...avatar,
+      id: 'avatar-from-asset',
+      name,
+      photoPath,
+    }));
+    render(<App />);
+    await openEmptyAvatarCreation();
+
+    fireEvent.change(screen.getByLabelText('模特名称'), { target: { value: '素材模特' } });
+    fireEvent.click(screen.getByRole('button', { name: '从素材库选择' }));
+    let dialog = await screen.findByRole('dialog', { name: '选择图像素材' });
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.getByLabelText('模特名称')).toHaveValue('素材模特');
+
+    fireEvent.click(screen.getByRole('button', { name: '从素材库选择' }));
+    dialog = await screen.findByRole('dialog', { name: '选择图像素材' });
+    fireEvent.click(within(dialog).getByRole('button', { name: `选择 ${managedImageAsset.name}` }));
+
+    const preview = await screen.findByRole('img', { name: '待保存模特照片预览' });
+    expect(preview).toHaveAttribute(
+      'src',
+      `smo-media://media/${encodeURIComponent(managedImageAsset.path)}`,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '保存模特' }));
+    expect(smo.avatars.create).toHaveBeenCalledWith({
+      name: '素材模特',
+      photoPath: managedImageAsset.path,
+    });
+  });
+
+  test('opens the existing image import page from an empty picker', async () => {
+    smo.avatars.list.mockResolvedValue([]);
+    render(<App />);
+    await openEmptyAvatarCreation();
+
+    fireEvent.click(screen.getByRole('button', { name: '从素材库选择' }));
+    const dialog = await screen.findByRole('dialog', { name: '选择图像素材' });
+    expect(await within(dialog).findByText('暂无图像素材')).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: '先去导入素材' }));
+
+    expect(await screen.findByRole('heading', { name: '图像素材' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '导入图像' })).toBeInTheDocument();
+  });
+});
+
+describe('managed audio assets in production forms', () => {
+  test('replaces a system-selected speech reference with a managed audio asset', async () => {
+    smo.files.selectAudio.mockResolvedValue('G:\\recordings\\original-reference.wav');
+    smo.assets.list.mockImplementation(async (input?: { kind?: 'image' | 'audio' }) =>
+      input?.kind === 'audio' ? [managedAudioAsset] : [],
+    );
+    await renderStudio();
+    fireEvent.click(studioModeButton('语音'));
+    const panel = within(studioModePanel('语音'));
+
+    fireEvent.click(panel.getByRole('button', { name: '选择音频' }));
+    expect(await panel.findByText('original-reference.wav')).toBeInTheDocument();
+
+    fireEvent.click(panel.getByRole('button', { name: '从素材库选择' }));
+    const dialog = await screen.findByRole('dialog', { name: '选择音频素材' });
+    fireEvent.click(within(dialog).getByRole('button', { name: `选择 ${managedAudioAsset.name}` }));
+
+    const audio = await panel.findByLabelText('参考音频');
+    expect(audio).toHaveAttribute(
+      'src',
+      `smo-media://media/${encodeURIComponent(managedAudioAsset.path)}`,
+    );
+    expect(panel.getByText('asset-audio-1.wav')).toBeInTheDocument();
+    expect(panel.queryByText('original-reference.wav')).not.toBeInTheDocument();
+    expect(smo.files.selectAudio).toHaveBeenCalledTimes(1);
+  });
+
+  test('selects managed audio for an audio digital human without losing the prompt draft', async () => {
+    smo.assets.list.mockImplementation(async (input?: { kind?: 'image' | 'audio' }) =>
+      input?.kind === 'audio' ? [managedAudioAsset] : [],
+    );
+    await renderStudio();
+    fireEvent.click(screen.getByRole('tab', { name: '音频数字人' }));
+    const panel = within(screen.getByRole('tabpanel', { name: '音频数字人' }));
+    fireEvent.change(panel.getByLabelText('动作/画面提示词'), {
+      target: { value: '保留这段动作提示词' },
+    });
+
+    fireEvent.click(panel.getByRole('button', { name: '从素材库选择' }));
+    let dialog = await screen.findByRole('dialog', { name: '选择音频素材' });
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(panel.getByLabelText('动作/画面提示词')).toHaveValue('保留这段动作提示词');
+
+    fireEvent.click(panel.getByRole('button', { name: '从素材库选择' }));
+    dialog = await screen.findByRole('dialog', { name: '选择音频素材' });
+    fireEvent.click(within(dialog).getByRole('button', { name: `选择 ${managedAudioAsset.name}` }));
+
+    const audio = await panel.findByLabelText('所选音频');
+    expect(audio).toHaveAttribute(
+      'src',
+      `smo-media://media/${encodeURIComponent(managedAudioAsset.path)}`,
+    );
+    expect(panel.getByLabelText('动作/画面提示词')).toHaveValue('保留这段动作提示词');
+  });
 });
 
 describe('text-to-video studio', () => {

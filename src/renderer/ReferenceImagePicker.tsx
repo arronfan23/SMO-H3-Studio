@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react';
-import { ImagePlus, X } from 'lucide-react';
+import { ImagePlus, Library, X } from 'lucide-react';
+import { MediaAssetPickerDialog } from './MediaAssetPickerDialog';
 import { useMediaUrl } from './useMediaUrl';
 import { errorMessage, fileName } from './ui';
 
@@ -78,6 +79,7 @@ export function ReferenceImagePicker({
   onError,
 }: ReferenceImagePickerProps) {
   const [selecting, setSelecting] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
   const [dropActive, setDropActive] = useState(false);
   const mountedRef = useRef(true);
   const operationIdRef = useRef(0);
@@ -150,6 +152,26 @@ export function ReferenceImagePicker({
     onErrorRef.current(null);
   };
 
+  const selectLibraryImage = (selected: string): void => {
+    if (disabledRef.current) return;
+    operationIdRef.current += 1;
+    setSelecting(false);
+    setDropActive(false);
+    onErrorRef.current(null);
+    const currentPaths = pathsRef.current;
+    if (currentPaths.length >= maxRef.current) {
+      onErrorRef.current(`最多 ${maxRef.current} 张参考图，本次选择未添加。`);
+      return;
+    }
+    const { additions, hasDuplicates } = additionsWithoutDuplicates([selected], currentPaths);
+    if (hasDuplicates) {
+      onErrorRef.current('参考图路径重复，未重复添加。');
+    }
+    if (additions.length > 0) {
+      onChangeRef.current([...currentPaths, ...additions]);
+    }
+  };
+
   const handleDrop = (event: DragEvent<HTMLDivElement>): void => {
     event.preventDefault();
     setDropActive(false);
@@ -199,15 +221,29 @@ export function ReferenceImagePicker({
   return (
     <div className="reference-image-picker">
       <div className="reference-image-toolbar">
-        <button
-          className="button button-secondary"
-          type="button"
-          disabled={disabled || selecting || paths.length >= max}
-          onClick={() => void selectImage()}
-        >
-          <ImagePlus size={16} aria-hidden="true" />
-          {selecting ? '正在选择…' : '选择参考图'}
-        </button>
+        <div className="reference-image-actions">
+          <button
+            className="button button-secondary"
+            type="button"
+            disabled={disabled || selecting || paths.length >= max}
+            onClick={() => void selectImage()}
+          >
+            <ImagePlus size={16} aria-hidden="true" />
+            {selecting ? '正在选择…' : '选择参考图'}
+          </button>
+          <button
+            className="button button-secondary"
+            type="button"
+            disabled={disabled || selecting || paths.length >= max}
+            onClick={() => {
+              onErrorRef.current(null);
+              setLibraryOpen(true);
+            }}
+          >
+            <Library size={16} aria-hidden="true" />
+            从素材库选择
+          </button>
+        </div>
         <span className="reference-image-count">{paths.length} / {max}</span>
       </div>
       <div
@@ -247,6 +283,13 @@ export function ReferenceImagePicker({
           </ol>
         )}
       </div>
+      {libraryOpen && (
+        <MediaAssetPickerDialog
+          kind="image"
+          onSelect={selectLibraryImage}
+          onClose={() => setLibraryOpen(false)}
+        />
+      )}
     </div>
   );
 }
