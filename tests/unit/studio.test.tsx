@@ -45,6 +45,19 @@ const managedImageAsset: MediaAsset = {
   updatedAt: '2026-11-22T08:00:00.000Z',
 };
 
+const managedAudioAsset: MediaAsset = {
+  id: 'asset-audio-1',
+  kind: 'audio',
+  name: '素材旁白',
+  originalName: 'narration.wav',
+  path: 'G:\\SMO-H3-Data\\assets\\audio\\asset-audio-1.wav',
+  extension: '.wav',
+  sizeBytes: 4096,
+  sha256: 'asset-audio-hash',
+  createdAt: '2026-11-23T08:00:00.000Z',
+  updatedAt: '2026-11-23T08:00:00.000Z',
+};
+
 function createWork(overrides: Partial<Work>): Work {
   return {
     id: 'work-1',
@@ -609,6 +622,81 @@ describe('SMO.H3 Studio navigation and avatars', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('bad.txt');
     expect(await screen.findByText(managedImageAsset.name)).toBeInTheDocument();
     expect(smo.assets.list).toHaveBeenCalledTimes(2);
+  });
+
+  test('重命名成功但刷新失败时先用返回值更新名称并独立报告读取错误', async () => {
+    smo.assets.list
+      .mockResolvedValueOnce([managedImageAsset])
+      .mockRejectedValueOnce(new Error('重命名后刷新失败'));
+    smo.assets.rename.mockResolvedValue({ ...managedImageAsset, name: '更新后的素材名' });
+    await renderStudio();
+    fireEvent.click(screen.getByRole('button', { name: '图像素材' }));
+    await screen.findByText(managedImageAsset.name);
+
+    fireEvent.click(screen.getByRole('button', { name: `重命名 ${managedImageAsset.name}` }));
+    fireEvent.change(screen.getByLabelText('素材名称'), {
+      target: { value: '更新后的素材名' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保存名称' }));
+
+    expect(await screen.findByText('更新后的素材名')).toBeInTheDocument();
+    expect(screen.queryByText(managedImageAsset.name)).not.toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent('素材读取失败');
+    expect(screen.getByRole('alert')).toHaveTextContent('重命名后刷新失败');
+    expect(screen.queryByRole('dialog', { name: '重命名素材' })).not.toBeInTheDocument();
+  });
+
+  test('删除成功但刷新失败时先按返回 ID 移除卡片并独立报告读取错误', async () => {
+    smo.assets.list
+      .mockResolvedValueOnce([managedImageAsset])
+      .mockRejectedValueOnce(new Error('删除后刷新失败'));
+    smo.assets.delete.mockResolvedValue({ id: managedImageAsset.id });
+    await renderStudio();
+    fireEvent.click(screen.getByRole('button', { name: '图像素材' }));
+    await screen.findByText(managedImageAsset.name);
+
+    fireEvent.click(screen.getByRole('button', { name: `删除 ${managedImageAsset.name}` }));
+    fireEvent.click(screen.getByRole('button', { name: '确认删除' }));
+
+    await waitFor(() =>
+      expect(screen.queryByText(managedImageAsset.name)).not.toBeInTheDocument(),
+    );
+    expect(await screen.findByRole('alert')).toHaveTextContent('素材读取失败');
+    expect(screen.getByRole('alert')).toHaveTextContent('删除后刷新失败');
+    expect(screen.queryByRole('dialog', { name: '删除素材' })).not.toBeInTheDocument();
+  });
+
+  test('图像和音频素材页首次访问才挂载，之后保留实例且不预读未访问媒体', async () => {
+    smo.assets.list.mockResolvedValue([managedImageAsset, managedAudioAsset]);
+    await renderStudio();
+
+    expect(document.getElementById('media-assets-image-panel')).toBeNull();
+    expect(document.getElementById('media-assets-audio-panel')).toBeNull();
+    expect(smo.files.mediaUrl).not.toHaveBeenCalledWith(managedImageAsset.path);
+    expect(smo.files.mediaUrl).not.toHaveBeenCalledWith(managedAudioAsset.path);
+
+    fireEvent.click(screen.getByRole('button', { name: '图像素材' }));
+    const imageSearch = await screen.findByRole('textbox', { name: '搜索图像素材' });
+    fireEvent.change(imageSearch, { target: { value: '图像搜索草稿' } });
+    expect(document.getElementById('media-assets-audio-panel')).toBeNull();
+    await waitFor(() => expect(smo.files.mediaUrl).toHaveBeenCalledWith(managedImageAsset.path));
+    expect(smo.files.mediaUrl).not.toHaveBeenCalledWith(managedAudioAsset.path);
+
+    fireEvent.click(screen.getByRole('button', { name: '音频素材' }));
+    const audioSearch = await screen.findByRole('textbox', { name: '搜索音频素材' });
+    fireEvent.change(audioSearch, { target: { value: '音频搜索草稿' } });
+    expect(document.getElementById('media-assets-image-panel')).not.toBeVisible();
+    expect(document.getElementById('media-assets-audio-panel')).toBeVisible();
+    await waitFor(() => expect(smo.files.mediaUrl).toHaveBeenCalledWith(managedAudioAsset.path));
+
+    fireEvent.click(screen.getByRole('button', { name: '图像素材' }));
+    expect(screen.getByRole('textbox', { name: '搜索图像素材' })).toBe(imageSearch);
+    expect(imageSearch).toHaveValue('图像搜索草稿');
+    expect(document.getElementById('media-assets-audio-panel')).not.toBeVisible();
+
+    fireEvent.click(screen.getByRole('button', { name: '音频素材' }));
+    expect(screen.getByRole('textbox', { name: '搜索音频素材' })).toBe(audioSearch);
+    expect(audioSearch).toHaveValue('音频搜索草稿');
   });
 
   test('offers a real creation entry when no avatar exists', async () => {

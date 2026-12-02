@@ -1,5 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
+import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { SmoApi } from '../../src/shared/ipc';
 import type {
@@ -49,6 +51,8 @@ function renderPage({
   kind = 'image',
   assets = [imageAsset],
   active = true,
+  loading = false,
+  error = null,
   onImport = vi.fn().mockResolvedValue([]),
   onRename = vi.fn().mockResolvedValue(undefined),
   onDelete = vi.fn().mockResolvedValue(undefined),
@@ -56,11 +60,13 @@ function renderPage({
   kind?: MediaAssetKind;
   assets?: MediaAsset[];
   active?: boolean;
+  loading?: boolean;
+  error?: string | null;
   onImport?: ReturnType<typeof vi.fn>;
   onRename?: ReturnType<typeof vi.fn>;
   onDelete?: ReturnType<typeof vi.fn>;
 } = {}) {
-  const props = { kind, assets, active, onImport, onRename, onDelete };
+  const props = { kind, assets, active, loading, error, onImport, onRename, onDelete };
   const view = render(<MediaAssetsPage {...props} />);
   return { ...view, props, onImport, onRename, onDelete };
 }
@@ -104,6 +110,18 @@ describe('MediaAssetsPage', () => {
     expect(screen.getByText('0 项')).toBeInTheDocument();
     expect(screen.getByText('暂无图像素材')).toBeInTheDocument();
     expect(screen.getByText('导入或拖放图像后，会在这里统一显示。')).toBeInTheDocument();
+  });
+
+  test('shows an independent read failure without a zero count or empty-library state', () => {
+    renderPage({ assets: [], error: '素材数据库不可用' });
+
+    expect(screen.getByRole('alert')).toHaveTextContent('素材读取失败');
+    expect(screen.getByRole('alert')).toHaveTextContent('素材数据库不可用');
+    expect(screen.queryByText('0 项')).not.toBeInTheDocument();
+    expect(screen.queryByText('暂无图像素材')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('导入或拖放图像后，会在这里统一显示。'),
+    ).not.toBeInTheDocument();
   });
 
   test('filters by name case-insensitively and explains an empty search result', async () => {
@@ -177,7 +195,8 @@ describe('MediaAssetsPage', () => {
   test('renames an asset through the dialog callback', async () => {
     const { onRename } = renderPage();
 
-    fireEvent.click(screen.getByRole('button', { name: `重命名 ${imageAsset.name}` }));
+    const trigger = screen.getByRole('button', { name: `重命名 ${imageAsset.name}` });
+    fireEvent.click(trigger);
     const dialog = screen.getByRole('dialog', { name: '重命名素材' });
     const input = within(dialog).getByLabelText('素材名称');
     expect(input).toHaveValue(imageAsset.name);
@@ -186,6 +205,31 @@ describe('MediaAssetsPage', () => {
 
     await waitFor(() => expect(onRename).toHaveBeenCalledWith(imageAsset.id, '新品主图'));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
+  test('focuses search when a renamed asset no longer matches the active query', async () => {
+    const view = renderPage();
+    const search = screen.getByRole('textbox', { name: '搜索图像素材' });
+    fireEvent.change(search, { target: { value: imageAsset.name } });
+    view.props.onRename.mockImplementation(async () => {
+      view.rerender(
+        <MediaAssetsPage
+          {...view.props}
+          assets={[{ ...imageAsset, name: '不再匹配的新名称' }]}
+        />,
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: `重命名 ${imageAsset.name}` }));
+    fireEvent.change(screen.getByLabelText('素材名称'), {
+      target: { value: '不再匹配的新名称' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保存名称' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(screen.getByText('没有匹配的图像素材')).toBeInTheDocument();
+    expect(search).toHaveFocus();
   });
 
   test('requires a second confirmation before deleting an asset', async () => {
@@ -210,6 +254,23 @@ describe('MediaAssetsPage', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('素材仍被占用');
     expect(screen.getByRole('dialog', { name: '删除素材' })).toBeInTheDocument();
+  });
+
+  test('wraps continuous long names in card content and the delete explanation', async () => {
+    const longName = '长'.repeat(180);
+    renderPage({ assets: [{ ...imageAsset, name: longName }] });
+
+    expect(screen.getByRole('heading', { name: longName })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: `删除 ${longName}` }));
+    expect(screen.getByRole('dialog', { name: '删除素材' })).toHaveTextContent(longName);
+
+    const css = await readFile(resolve(process.cwd(), 'src/renderer/styles.css'), 'utf8');
+    const cardRule = css.match(/\.media-asset-copy\s*\{([^}]*)\}/)?.[1];
+    const deleteRule = css.match(/\.media-asset-delete-description\s*\{([^}]*)\}/)?.[1];
+    expect(cardRule).toBeDefined();
+    expect(cardRule).toContain('overflow-wrap: anywhere');
+    expect(deleteRule).toBeDefined();
+    expect(deleteRule).toContain('overflow-wrap: anywhere');
   });
 
   test('opens the managed directory for an asset', async () => {

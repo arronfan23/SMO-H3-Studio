@@ -257,6 +257,7 @@ export function MediaAssetsPage({
   const [mutationError, setMutationError] = useState<string | null>(null);
   const pageRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const previewTriggerRef = useRef<HTMLButtonElement | null>(null);
   const renameTriggerRef = useRef<HTMLButtonElement | null>(null);
   const deleteTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -338,8 +339,15 @@ export function MediaAssetsPage({
   const closeRename = (): void => {
     setRenameTarget(null);
     setMutationError(null);
-    renameTriggerRef.current?.focus();
+    const trigger = renameTriggerRef.current;
     renameTriggerRef.current = null;
+    if (trigger?.isConnected) {
+      trigger.focus();
+    } else if (searchInputRef.current !== null) {
+      searchInputRef.current.focus();
+    } else {
+      pageRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+    }
   };
 
   const saveRename = async (): Promise<void> => {
@@ -422,7 +430,7 @@ export function MediaAssetsPage({
           <h2>{copy.title}</h2>
         </div>
         <div className="media-assets-header-actions">
-          <span>{assets.length} 项</span>
+          {listError === null && <span>{assets.length} 项</span>}
           <button
             className="button button-primary"
             type="button"
@@ -478,6 +486,7 @@ export function MediaAssetsPage({
             搜索{copy.title}
           </label>
           <input
+            ref={searchInputRef}
             id={`media-asset-search-${kind}`}
             type="text"
             value={query}
@@ -488,7 +497,11 @@ export function MediaAssetsPage({
         </div>
       </div>
 
-      {listError && <p className="form-error media-asset-list-message" role="alert">{listError}</p>}
+      {listError && (
+        <p className="form-error media-asset-list-message" role="alert">
+          <strong>素材读取失败</strong>：{listError}
+        </p>
+      )}
       {actionError && <p className="form-error media-asset-list-message" role="alert">{actionError}</p>}
       {importError && <p className="form-error media-asset-list-message" role="alert">{importError}</p>}
       {importResults.length > 0 && (
@@ -508,7 +521,7 @@ export function MediaAssetsPage({
         </div>
       )}
 
-      {loading && assets.length === 0 ? (
+      {listError !== null && assets.length === 0 ? null : loading && assets.length === 0 ? (
         <div className="page-state">正在读取{copy.title}…</div>
       ) : filteredAssets.length === 0 ? (
         <div className="empty-state media-asset-empty">
@@ -646,7 +659,9 @@ export function MediaAssetsPage({
         >
           <div className="modal-card">
             <h3>删除素材</h3>
-            <p>确定要删除“{deleteTarget.name}”吗？受管副本将一并删除，此操作不可撤销。</p>
+            <p className="media-asset-delete-description">
+              确定要删除“{deleteTarget.name}”吗？受管副本将一并删除，此操作不可撤销。
+            </p>
             {mutationError && <p className="form-error" role="alert">{mutationError}</p>}
             <div className="modal-actions">
               <button

@@ -99,6 +99,8 @@ interface StudioApplicationProps {
 function StudioApplication({ initialModelDirectory }: StudioApplicationProps) {
   const [page, setPage] = useState<PageId>('studio');
   const [sanmaoVisited, setSanmaoVisited] = useState(false);
+  const [imageAssetsVisited, setImageAssetsVisited] = useState(false);
+  const [audioAssetsVisited, setAudioAssetsVisited] = useState(false);
   const [settingsService, setSettingsService] = useState<'polish' | 'sanmao'>('polish');
   const [studioMode, setStudioMode] = useState<StudioMode>('video');
   const [studioExpanded, setStudioExpanded] = useState(true);
@@ -118,6 +120,8 @@ function StudioApplication({ initialModelDirectory }: StudioApplicationProps) {
 
   useEffect(() => {
     if (page === 'sanmao') setSanmaoVisited(true);
+    if (page === 'asset-image') setImageAssetsVisited(true);
+    if (page === 'asset-audio') setAudioAssetsVisited(true);
   }, [page]);
 
   const refreshAvatars = useCallback(async (preferredId?: string): Promise<void> => {
@@ -227,12 +231,20 @@ function StudioApplication({ initialModelDirectory }: StudioApplicationProps) {
   }, [refreshMediaAssets]);
 
   const renameMediaAsset = useCallback(async (id: string, name: string): Promise<void> => {
-    await window.smo.assets.rename({ id, name });
+    const renamed = await window.smo.assets.rename({ id, name });
+    if (mountedRef.current) {
+      setMediaAssets((current) =>
+        current.map((asset) => asset.id === id ? renamed : asset),
+      );
+    }
     await refreshMediaAssets();
   }, [refreshMediaAssets]);
 
   const deleteMediaAsset = useCallback(async (id: string): Promise<void> => {
-    await window.smo.assets.delete({ id });
+    const deleted = await window.smo.assets.delete({ id });
+    if (mountedRef.current) {
+      setMediaAssets((current) => current.filter((asset) => asset.id !== deleted.id));
+    }
     await refreshMediaAssets();
   }, [refreshMediaAssets]);
 
@@ -449,30 +461,34 @@ function StudioApplication({ initialModelDirectory }: StudioApplicationProps) {
               onChanged={refreshAvatars}
             />
           )}
-          <div id="media-assets-image-panel" hidden={page !== 'asset-image'}>
-            <MediaAssetsPage
-              kind="image"
-              assets={mediaAssets.filter((asset) => asset.kind === 'image')}
-              active={page === 'asset-image'}
-              loading={mediaAssetsLoading}
-              error={mediaAssetsError}
-              onImport={(files) => importMediaAssets('image', files)}
-              onRename={renameMediaAsset}
-              onDelete={deleteMediaAsset}
-            />
-          </div>
-          <div id="media-assets-audio-panel" hidden={page !== 'asset-audio'}>
-            <MediaAssetsPage
-              kind="audio"
-              assets={mediaAssets.filter((asset) => asset.kind === 'audio')}
-              active={page === 'asset-audio'}
-              loading={mediaAssetsLoading}
-              error={mediaAssetsError}
-              onImport={(files) => importMediaAssets('audio', files)}
-              onRename={renameMediaAsset}
-              onDelete={deleteMediaAsset}
-            />
-          </div>
+          {imageAssetsVisited && (
+            <div id="media-assets-image-panel" hidden={page !== 'asset-image'}>
+              <MediaAssetsPage
+                kind="image"
+                assets={mediaAssets.filter((asset) => asset.kind === 'image')}
+                active={page === 'asset-image'}
+                loading={mediaAssetsLoading}
+                error={mediaAssetsError}
+                onImport={(files) => importMediaAssets('image', files)}
+                onRename={renameMediaAsset}
+                onDelete={deleteMediaAsset}
+              />
+            </div>
+          )}
+          {audioAssetsVisited && (
+            <div id="media-assets-audio-panel" hidden={page !== 'asset-audio'}>
+              <MediaAssetsPage
+                kind="audio"
+                assets={mediaAssets.filter((asset) => asset.kind === 'audio')}
+                active={page === 'asset-audio'}
+                loading={mediaAssetsLoading}
+                error={mediaAssetsError}
+                onImport={(files) => importMediaAssets('audio', files)}
+                onRename={renameMediaAsset}
+                onDelete={deleteMediaAsset}
+              />
+            </div>
+          )}
           {page === 'works' && (
             <WorksPage
               avatars={avatars}
