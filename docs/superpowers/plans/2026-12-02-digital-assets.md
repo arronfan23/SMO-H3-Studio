@@ -145,11 +145,11 @@ git commit -m "Use digital assets in production forms"
 
 **文件：** `tests/e2e/assets.spec.ts`、`src/renderer/ReleaseNotesDialog.tsx`、`tests/unit/release-notes-dialog.test.tsx`、`tests/e2e/studio.spec.ts`、`tests/e2e/package.spec.ts`、`package.json`、`package-lock.json`
 
-- [ ] **步骤 1：新增真实导入与重启场景**
+- [x] **步骤 1：新增真实导入与重启场景**
 
 在临时数据目录导入真实图像和音频，验证预览、搜索、重命名、从素材库选择、删除引用保护、重启后列表与文件一致。验证 960×640、1280×820、1920×1080 无溢出，截图保留。
 
-- [ ] **步骤 2：加入 0.6.6 发行说明并完整验证**
+- [x] **步骤 2：加入 0.6.6 发行说明并完整验证**
 
 运行：`npm run typecheck`
 
@@ -159,7 +159,7 @@ git commit -m "Use digital assets in production forms"
 
 发行说明覆盖三类素材、受管副本、制作复用和删除保护；普通 E2E 与 package 继续读取 package.json 当前版本。
 
-- [ ] **步骤 3：构建 0.6.6 与安装包验收**
+- [x] **步骤 3：构建 0.6.6 与安装包验收**
 
 运行：`npm version 0.6.6 --no-git-tag-version`
 
