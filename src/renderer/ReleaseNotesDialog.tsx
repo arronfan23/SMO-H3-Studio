@@ -3,6 +3,12 @@ import { useEffect, useState } from 'react';
 export const SEEN_VERSION_STORAGE_KEY = 'smo-h3-studio:seen-version';
 
 const RELEASE_NOTES: Record<string, string[]> = {
+  '0.6.6': [
+    '数字模特、图像素材和音频素材统一归入数字资产目录。',
+    '导入的图像和音频会复制到受管目录，原始文件保持不变。',
+    '制作台和新建模特可直接从素材库选择，重复使用已有素材。',
+    '数字模特、活动任务或失败重试仍引用素材时，会阻止误删。',
+  ],
   '0.6.5': [
     '任意时长音频自动分段生成，一次点击即可完成长视频。',
     '支持断点续作，已完成的有效分段可以直接复用。',

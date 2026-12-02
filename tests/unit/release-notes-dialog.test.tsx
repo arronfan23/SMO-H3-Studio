@@ -4,6 +4,13 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { ReleaseNotesDialog } from '../../src/renderer/ReleaseNotesDialog';
 import type { SmoApi } from '../../src/shared/ipc';
 
+const NOTES_0_6_6 = [
+  '数字模特、图像素材和音频素材统一归入数字资产目录。',
+  '导入的图像和音频会复制到受管目录，原始文件保持不变。',
+  '制作台和新建模特可直接从素材库选择，重复使用已有素材。',
+  '数字模特、活动任务或失败重试仍引用素材时，会阻止误删。',
+];
+
 const NOTES_0_6_5 = [
   '任意时长音频自动分段生成，一次点击即可完成长视频。',
   '支持断点续作，已完成的有效分段可以直接复用。',
@@ -38,6 +45,22 @@ afterEach(() => {
 });
 
 describe('ReleaseNotesDialog', () => {
+  test('shows all 0.6.6 digital asset changes without falling back to generic or legacy notes', async () => {
+    mockVersion('0.6.6');
+    render(<ReleaseNotesDialog />);
+
+    const dialog = await screen.findByRole('dialog', { name: '更新内容' });
+    expect(dialog).toHaveTextContent('版本 0.6.6');
+    for (const note of NOTES_0_6_6) {
+      expect(dialog).toHaveTextContent(note);
+    }
+    expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
+    for (const note of [...NOTES_0_6_5, ...NOTES_0_6_4, ...NOTES_0_6_3]) {
+      expect(dialog).not.toHaveTextContent(note);
+    }
+    expect(dialog).not.toHaveTextContent('三脚猫支持多轮工具调用');
+  });
+
   test('shows all 0.6.5 long-audio changes without falling back to generic or legacy notes', async () => {
     mockVersion('0.6.5');
     render(<ReleaseNotesDialog />);
@@ -48,7 +71,7 @@ describe('ReleaseNotesDialog', () => {
       expect(dialog).toHaveTextContent(note);
     }
     expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
-    for (const note of [...NOTES_0_6_4, ...NOTES_0_6_3]) {
+    for (const note of [...NOTES_0_6_6, ...NOTES_0_6_4, ...NOTES_0_6_3]) {
       expect(dialog).not.toHaveTextContent(note);
     }
     expect(dialog).not.toHaveTextContent('三脚猫支持多轮工具调用');
@@ -64,7 +87,7 @@ describe('ReleaseNotesDialog', () => {
       expect(dialog).toHaveTextContent(note);
     }
     expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
-    for (const note of [...NOTES_0_6_3, ...NOTES_0_6_5]) {
+    for (const note of [...NOTES_0_6_6, ...NOTES_0_6_3, ...NOTES_0_6_5]) {
       expect(dialog).not.toHaveTextContent(note);
     }
     expect(dialog).not.toHaveTextContent('三脚猫支持多轮工具调用');
@@ -79,7 +102,7 @@ describe('ReleaseNotesDialog', () => {
     for (const note of NOTES_0_6_3) {
       expect(dialog).toHaveTextContent(note);
     }
-    for (const note of [...NOTES_0_6_4, ...NOTES_0_6_5]) {
+    for (const note of [...NOTES_0_6_6, ...NOTES_0_6_4, ...NOTES_0_6_5]) {
       expect(dialog).not.toHaveTextContent(note);
     }
     expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
@@ -94,7 +117,7 @@ describe('ReleaseNotesDialog', () => {
     expect(dialog).toHaveTextContent('版本 0.6.0');
     expect(dialog).toHaveTextContent('三脚猫支持多轮工具调用');
     expect(dialog).toHaveTextContent('新增版本更新内容提示');
-    for (const note of [...NOTES_0_6_3, ...NOTES_0_6_4, ...NOTES_0_6_5]) {
+    for (const note of [...NOTES_0_6_6, ...NOTES_0_6_3, ...NOTES_0_6_4, ...NOTES_0_6_5]) {
       expect(dialog).not.toHaveTextContent(note);
     }
     expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
