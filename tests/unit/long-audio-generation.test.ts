@@ -568,6 +568,7 @@ describe('long audio resume and failures', () => {
     ]);
     harness.comfy.failAtSubmission = undefined;
 
+    await vi.waitFor(() => expect(harness.jobCoordinator.activeCount).toBe(0));
     const retry = await harness.retryWork(original.id);
     const retried = await waitForWork(harness.store, retry.id, 'done');
     const newMetadata = longAudio(retried);
