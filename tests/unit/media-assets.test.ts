@@ -36,6 +36,7 @@ import type {
 const publishRace = vi.hoisted(() => ({
   enabled: false,
   destination: '',
+  hardLinkErrorCode: null as string | null,
 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -55,6 +56,13 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     }) as typeof actual.rename,
     link: (async (oldPath: string, newPath: string) => {
       compete(newPath);
+      if (publishRace.hardLinkErrorCode !== null) {
+        const error = new Error(
+          `${publishRace.hardLinkErrorCode}: hard links are unsupported`,
+        ) as NodeJS.ErrnoException;
+        error.code = publishRace.hardLinkErrorCode;
+        throw error;
+      }
       return actual.link(oldPath, newPath);
     }) as typeof actual.link,
   };
@@ -188,6 +196,7 @@ async function importImage(
 afterEach(async () => {
   publishRace.enabled = false;
   publishRace.destination = '';
+  publishRace.hardLinkErrorCode = null;
   vi.restoreAllMocks();
   vi.useRealTimers();
   for (const store of stores.splice(0)) {
@@ -425,6 +434,51 @@ describe('managed media import', () => {
       Buffer.from('competing destination bytes'),
     );
     expect(outcome).toBeInstanceOf(Error);
+    expect(harness.store.listMediaAssets()).toEqual([]);
+    await expect(readFile(sourcePath)).resolves.toEqual(Buffer.from('incoming bytes'));
+  });
+
+  test.each(['image', 'audio'] as const)(
+    'imports %s assets when the destination filesystem does not support hard links',
+    async (kind) => {
+      const harness = await createHarness();
+      const extension = kind === 'image' ? '.png' : '.m4a';
+      const sourcePath = await harness.addSource(
+        `exfat${extension}`,
+        `${kind} bytes`,
+        kind,
+      );
+      publishRace.hardLinkErrorCode = 'EISDIR';
+
+      const result = await harness.service.importMediaAsset(kind, sourcePath);
+
+      expect(result.duplicate).toBe(false);
+      await expect(readFile(result.asset.path)).resolves.toEqual(
+        Buffer.from(`${kind} bytes`),
+      );
+      await expect(
+        readdir(join(harness.directory, 'assets', kind === 'image' ? 'images' : 'audio')),
+      ).resolves.toEqual([basename(result.asset.path)]);
+      await expect(readFile(sourcePath)).resolves.toEqual(
+        Buffer.from(`${kind} bytes`),
+      );
+    },
+  );
+
+  test('never overwrites a competing destination when hard links are unsupported', async () => {
+    const harness = await createHarness();
+    const sourcePath = await harness.addSource('exfat-race.png', 'incoming bytes');
+    publishRace.enabled = true;
+    publishRace.hardLinkErrorCode = 'EISDIR';
+
+    const outcome = await harness.service
+      .importMediaAsset('image', sourcePath)
+      .catch((error: unknown) => error);
+
+    expect(outcome).toBeInstanceOf(Error);
+    await expect(readFile(publishRace.destination)).resolves.toEqual(
+      Buffer.from('competing destination bytes'),
+    );
     expect(harness.store.listMediaAssets()).toEqual([]);
     await expect(readFile(sourcePath)).resolves.toEqual(Buffer.from('incoming bytes'));
   });

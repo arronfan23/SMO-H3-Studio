@@ -4,6 +4,11 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { ReleaseNotesDialog } from '../../src/renderer/ReleaseNotesDialog';
 import type { SmoApi } from '../../src/shared/ipc';
 
+const NOTES_0_6_7 = [
+  '修复在 exFAT 移动硬盘上导入图像和音频时的 EISDIR 错误。',
+  '素材导入继续禁止覆盖已有目标文件，原始文件保持不变。',
+];
+
 const NOTES_0_6_6 = [
   '数字模特、图像素材和音频素材统一归入数字资产目录。',
   '导入的图像和音频会复制到受管目录，原始文件保持不变。',
@@ -45,6 +50,22 @@ afterEach(() => {
 });
 
 describe('ReleaseNotesDialog', () => {
+  test('shows all 0.6.7 exFAT import fixes without falling back to generic or legacy notes', async () => {
+    mockVersion('0.6.7');
+    render(<ReleaseNotesDialog />);
+
+    const dialog = await screen.findByRole('dialog', { name: '更新内容' });
+    expect(dialog).toHaveTextContent('版本 0.6.7');
+    for (const note of NOTES_0_6_7) {
+      expect(dialog).toHaveTextContent(note);
+    }
+    expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
+    for (const note of [...NOTES_0_6_6, ...NOTES_0_6_5, ...NOTES_0_6_4, ...NOTES_0_6_3]) {
+      expect(dialog).not.toHaveTextContent(note);
+    }
+    expect(dialog).not.toHaveTextContent('三脚猫支持多轮工具调用');
+  });
+
   test('shows all 0.6.6 digital asset changes without falling back to generic or legacy notes', async () => {
     mockVersion('0.6.6');
     render(<ReleaseNotesDialog />);
@@ -55,7 +76,7 @@ describe('ReleaseNotesDialog', () => {
       expect(dialog).toHaveTextContent(note);
     }
     expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
-    for (const note of [...NOTES_0_6_5, ...NOTES_0_6_4, ...NOTES_0_6_3]) {
+    for (const note of [...NOTES_0_6_7, ...NOTES_0_6_5, ...NOTES_0_6_4, ...NOTES_0_6_3]) {
       expect(dialog).not.toHaveTextContent(note);
     }
     expect(dialog).not.toHaveTextContent('三脚猫支持多轮工具调用');
@@ -71,7 +92,7 @@ describe('ReleaseNotesDialog', () => {
       expect(dialog).toHaveTextContent(note);
     }
     expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
-    for (const note of [...NOTES_0_6_6, ...NOTES_0_6_4, ...NOTES_0_6_3]) {
+    for (const note of [...NOTES_0_6_7, ...NOTES_0_6_6, ...NOTES_0_6_4, ...NOTES_0_6_3]) {
       expect(dialog).not.toHaveTextContent(note);
     }
     expect(dialog).not.toHaveTextContent('三脚猫支持多轮工具调用');
@@ -87,7 +108,7 @@ describe('ReleaseNotesDialog', () => {
       expect(dialog).toHaveTextContent(note);
     }
     expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
-    for (const note of [...NOTES_0_6_6, ...NOTES_0_6_3, ...NOTES_0_6_5]) {
+    for (const note of [...NOTES_0_6_7, ...NOTES_0_6_6, ...NOTES_0_6_3, ...NOTES_0_6_5]) {
       expect(dialog).not.toHaveTextContent(note);
     }
     expect(dialog).not.toHaveTextContent('三脚猫支持多轮工具调用');
@@ -102,7 +123,7 @@ describe('ReleaseNotesDialog', () => {
     for (const note of NOTES_0_6_3) {
       expect(dialog).toHaveTextContent(note);
     }
-    for (const note of [...NOTES_0_6_6, ...NOTES_0_6_4, ...NOTES_0_6_5]) {
+    for (const note of [...NOTES_0_6_7, ...NOTES_0_6_6, ...NOTES_0_6_4, ...NOTES_0_6_5]) {
       expect(dialog).not.toHaveTextContent(note);
     }
     expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
@@ -117,7 +138,7 @@ describe('ReleaseNotesDialog', () => {
     expect(dialog).toHaveTextContent('版本 0.6.0');
     expect(dialog).toHaveTextContent('三脚猫支持多轮工具调用');
     expect(dialog).toHaveTextContent('新增版本更新内容提示');
-    for (const note of [...NOTES_0_6_6, ...NOTES_0_6_3, ...NOTES_0_6_4, ...NOTES_0_6_5]) {
+    for (const note of [...NOTES_0_6_7, ...NOTES_0_6_6, ...NOTES_0_6_3, ...NOTES_0_6_4, ...NOTES_0_6_5]) {
       expect(dialog).not.toHaveTextContent(note);
     }
     expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');

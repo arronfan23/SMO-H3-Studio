@@ -34,6 +34,14 @@ import type { Store } from './store';
 
 const execFileAsync = promisify(execFile);
 
+const POWERSHELL_MOVE_FILE_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+[System.IO.File]::Move(
+  $env:SMO_ASSET_MOVE_SOURCE,
+  $env:SMO_ASSET_MOVE_DESTINATION
+)
+`;
+
 const ASSET_EXTENSIONS: Record<MediaAssetKind, ReadonlySet<string>> = {
   image: new Set(['.png', '.jpg', '.jpeg', '.webp']),
   audio: new Set(['.wav', '.mp3', '.flac', '.ogg', '.m4a']),
@@ -250,6 +258,22 @@ async function deleteFileByHandle(filePath: string, managedRoot: string): Promis
         ...process.env,
         SMO_ASSET_DELETE_PATH: filePath,
         SMO_ASSET_DELETE_ROOT: managedRoot,
+      },
+    },
+  );
+}
+
+async function moveFileWithoutReplace(source: string, destination: string): Promise<void> {
+  await execFileAsync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', POWERSHELL_MOVE_FILE_SCRIPT],
+    {
+      windowsHide: true,
+      maxBuffer: 1024 * 1024,
+      env: {
+        ...process.env,
+        SMO_ASSET_MOVE_SOURCE: source,
+        SMO_ASSET_MOVE_DESTINATION: destination,
       },
     },
   );
@@ -472,9 +496,25 @@ export class MediaAssetService {
         return { asset: duplicate, duplicate: true };
       }
 
-      await link(temporary, destination);
+      let linked = false;
+      try {
+        await link(temporary, destination);
+        linked = true;
+      } catch (error) {
+        if (
+          process.platform !== 'win32' ||
+          (error as NodeJS.ErrnoException).code !== 'EISDIR'
+        ) {
+          throw error;
+        }
+        // exFAT does not support hard links. File.Move is atomic within the
+        // same directory and, unlike fs.rename, refuses to replace a competitor.
+        await moveFileWithoutReplace(temporary, destination);
+      }
       destinationCreated = true;
-      await this.removeManagedFile(temporary, managedRoot);
+      if (linked) {
+        await this.removeManagedFile(temporary, managedRoot);
+      }
       const name = basename(
         source.originalName,
         extname(source.originalName),

@@ -1115,11 +1115,11 @@ test.describe('SMO.H3 Studio end-to-end', () => {
     });
     expect(version).toBe(packageManifest.version);
     await expect(dialog).toContainText(`版本 ${version}`);
-    await expect(dialog).toContainText('数字模特、图像素材和音频素材');
-    await expect(dialog).toContainText('复制到受管目录');
-    await expect(dialog).toContainText('制作台和新建模特可直接从素材库选择');
-    await expect(dialog).toContainText('活动任务或失败重试仍引用素材');
+    await expect(dialog).toContainText('exFAT 移动硬盘');
+    await expect(dialog).toContainText('EISDIR');
+    await expect(dialog).toContainText('禁止覆盖已有目标文件');
     await expect(dialog).not.toContainText('优化了稳定性与使用体验');
+    await expect(dialog).not.toContainText('数字模特、图像素材和音频素材');
     await expect(dialog).not.toContainText('任意时长音频自动分段生成');
     await expect(dialog).not.toContainText('重复打开只唤醒现有托盘程序');
     await expect(dialog).not.toContainText('制作台支持自适应双栏');

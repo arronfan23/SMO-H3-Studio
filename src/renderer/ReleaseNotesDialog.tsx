@@ -3,6 +3,10 @@ import { useEffect, useState } from 'react';
 export const SEEN_VERSION_STORAGE_KEY = 'smo-h3-studio:seen-version';
 
 const RELEASE_NOTES: Record<string, string[]> = {
+  '0.6.7': [
+    '修复在 exFAT 移动硬盘上导入图像和音频时的 EISDIR 错误。',
+    '素材导入继续禁止覆盖已有目标文件，原始文件保持不变。',
+  ],
   '0.6.6': [
     '数字模特、图像素材和音频素材统一归入数字资产目录。',
     '导入的图像和音频会复制到受管目录，原始文件保持不变。',
