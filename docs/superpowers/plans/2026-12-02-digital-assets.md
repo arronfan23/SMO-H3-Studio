@@ -116,21 +116,21 @@ git commit -m "Add digital assets library pages"
 
 **文件：** `src/renderer/MediaAssetPickerDialog.tsx`、`src/renderer/ReferenceImagePicker.tsx`、`src/renderer/AudioInput.tsx`、`src/renderer/AvatarsPage.tsx`、`src/renderer/styles.css`、`tests/unit/media-assets-page.test.tsx`、`tests/unit/reference-image-picker.test.tsx`、`tests/unit/studio.test.tsx`
 
-- [ ] **步骤 1：编写选择器失败测试**
+- [x] **步骤 1：编写选择器失败测试**
 
 验证按类型过滤、搜索、预览、试听、返回真实受管路径、空状态、图像数量上限和去重、音频替换，以及新建模特从素材库选择。系统文件选择和拖入仍可用。
 
-- [ ] **步骤 2：运行测试确认选择器缺失**
+- [x] **步骤 2：运行测试确认选择器缺失**
 
 运行：`npx vitest run tests/unit/media-assets-page.test.tsx tests/unit/reference-image-picker.test.tsx tests/unit/studio.test.tsx --reporter=dot`
 
 预期：FAIL，无法从素材库选择。
 
-- [ ] **步骤 3：实现统一素材选择对话框**
+- [x] **步骤 3：实现统一素材选择对话框**
 
 `MediaAssetPickerDialog` 仅负责按类型搜索和选择。`ReferenceImagePicker` 添加“从素材库选择”，逐项添加且尊重 `max` 和 `additionsWithoutDuplicates`；`AudioInput` 返回一个路径；`AvatarsPage` 可用素材作为模特照片。选择器打开和关闭保持草稿，不改变现有提交字段。
 
-- [ ] **步骤 4：运行回归并提交**
+- [x] **步骤 4：运行回归并提交**
 
 运行：`npx vitest run tests/unit/media-assets-page.test.tsx tests/unit/reference-image-picker.test.tsx tests/unit/studio.test.tsx --reporter=dot`
 
