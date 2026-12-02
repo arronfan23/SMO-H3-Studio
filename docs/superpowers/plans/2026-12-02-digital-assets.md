@@ -87,21 +87,21 @@ git commit -m "Add managed media asset storage"
 
 **文件：** `src/renderer/MediaAssetsPage.tsx`、`src/renderer/App.tsx`、`src/renderer/styles.css`、`tests/unit/media-assets-page.test.tsx`、`tests/unit/studio.test.tsx`
 
-- [ ] **步骤 1：编写素材页与导航失败测试**
+- [x] **步骤 1：编写素材页与导航失败测试**
 
 验证父目录展开/收起、三个子项、选中态、键盘导航、数量、空状态、图像预览、音频试听、搜索、重命名和删除确认。拖入多文件时返回逐项结果，切页暂停音频且保留其他页面草稿。
 
-- [ ] **步骤 2：运行测试确认页面缺失**
+- [x] **步骤 2：运行测试确认页面缺失**
 
 运行：`npx vitest run tests/unit/media-assets-page.test.tsx tests/unit/studio.test.tsx --reporter=dot`
 
 预期：FAIL，没有数字资产目录或素材页。
 
-- [ ] **步骤 3：实现素材页和目录**
+- [x] **步骤 3：实现素材页和目录**
 
 `MediaAssetsPage` 接收 `kind`、`assets`、`onImport`、`onRename`、`onDelete`，不复制后端逻辑。图像使用原始比例网格，音频使用列表与播放器，操作按钮使用现有 lucide 图标和对话框模式。`App.tsx` 统一加载、导入、重命名、删除素材，不新增重复状态源。
 
-- [ ] **步骤 4：运行测试并提交**
+- [x] **步骤 4：运行测试并提交**
 
 运行：`npx vitest run tests/unit/media-assets-page.test.tsx tests/unit/studio.test.tsx --reporter=dot`
 
