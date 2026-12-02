@@ -219,7 +219,7 @@ export function ReferenceImagePicker({
   };
 
   return (
-    <div className="reference-image-picker">
+    <div className="reference-image-picker" data-media-picker-root>
       <div className="reference-image-toolbar">
         <div className="reference-image-actions">
           <button
@@ -252,6 +252,8 @@ export function ReferenceImagePicker({
         aria-label="参考图拖放区"
         aria-disabled={disabled}
         aria-busy={selecting}
+        tabIndex={disabled ? -1 : 0}
+        data-media-picker-fallback
         data-drop-active={dropActive && !disabled ? 'true' : undefined}
         onDragOver={(event) => {
           event.preventDefault();

@@ -27,6 +27,45 @@ export interface MediaAssetPickerDialogProps {
   onClose: () => void;
 }
 
+function canReceiveFocus(element: HTMLElement | null): element is HTMLElement {
+  if (
+    !element?.isConnected ||
+    element.tabIndex < 0 ||
+    element.closest('[hidden], [aria-hidden="true"], .modal-overlay') !== null
+  ) {
+    return false;
+  }
+  return !(
+    (element instanceof HTMLButtonElement ||
+      element instanceof HTMLInputElement ||
+      element instanceof HTMLSelectElement ||
+      element instanceof HTMLTextAreaElement) &&
+    element.disabled
+  );
+}
+
+function restoreFocus(
+  origin: HTMLElement | null,
+  fallback: HTMLElement | null,
+  root: HTMLElement | null,
+): void {
+  const focusableSelector = 'button, input, select, textarea, [tabindex]';
+  const localControls = root?.isConnected
+    ? Array.from(root.querySelectorAll<HTMLElement>(focusableSelector))
+    : [];
+  const candidates = [
+    origin,
+    fallback,
+    ...localControls,
+    ...Array.from(document.querySelectorAll<HTMLElement>(focusableSelector)),
+  ];
+  for (const candidate of candidates) {
+    if (!canReceiveFocus(candidate)) continue;
+    candidate.focus();
+    if (document.activeElement === candidate) return;
+  }
+}
+
 function keepTabInDialog(event: KeyboardEvent<HTMLDivElement>): void {
   if (event.key !== 'Tab') return;
   const controls = Array.from(
@@ -108,16 +147,26 @@ export function MediaAssetPickerDialog({
   const [query, setQuery] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
+  const fallbackFocusRef = useRef<HTMLElement | null>(null);
+  const returnFocusRootRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     returnFocusRef.current = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null;
+    returnFocusRootRef.current = returnFocusRef.current?.closest<HTMLElement>(
+      '[data-media-picker-root]',
+    ) ?? null;
+    fallbackFocusRef.current = returnFocusRootRef.current?.querySelector<HTMLElement>(
+      '[data-media-picker-fallback]',
+    ) ?? null;
     searchRef.current?.focus();
     return () => {
-      if (returnFocusRef.current?.isConnected) {
-        returnFocusRef.current.focus();
-      }
+      restoreFocus(
+        returnFocusRef.current,
+        fallbackFocusRef.current,
+        returnFocusRootRef.current,
+      );
     };
   }, []);
 

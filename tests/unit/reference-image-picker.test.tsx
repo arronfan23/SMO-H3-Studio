@@ -67,6 +67,21 @@ function PickerHarness({
   );
 }
 
+function DisableWhileOpenHarness() {
+  const [disabled, setDisabled] = useState(false);
+  return (
+    <>
+      <PickerHarness
+        initialPaths={[]}
+        max={2}
+        disabled={disabled}
+        onChange={() => undefined}
+      />
+      <button type="button" onClick={() => setDisabled(true)}>下一可用控件</button>
+    </>
+  );
+}
+
 function renderPicker({
   initialPaths = [],
   max = 4,
@@ -160,6 +175,39 @@ describe('ReferenceImagePicker', () => {
 
     expect(screen.getByRole('button', { name: '从素材库选择' })).toBeDisabled();
     expect(listAssets).not.toHaveBeenCalled();
+  });
+
+  test('moves focus to the reference dropzone when selecting an image reaches the max', async () => {
+    renderPicker({ initialPaths: ['G:\\refs\\existing.png'], max: 2 });
+
+    const trigger = screen.getByRole('button', { name: '从素材库选择' });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole('dialog', { name: '选择图像素材' });
+    fireEvent.click(within(dialog).getByRole('button', { name: `选择 ${managedImage.name}` }));
+
+    expect(await screen.findByText(managedImage.originalName)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '从素材库选择' })).toBeDisabled();
+    expect(dropzone()).toHaveFocus();
+    expect(document.body).not.toHaveFocus();
+  });
+
+  test('falls forward to the next available control when the whole picker becomes disabled', async () => {
+    render(<DisableWhileOpenHarness />);
+
+    const trigger = screen.getByRole('button', { name: '从素材库选择' });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole('dialog', { name: '选择图像素材' });
+    fireEvent.click(screen.getByRole('button', { name: '下一可用控件' }));
+    expect(screen.getByRole('group', { name: '参考图拖放区' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.getByRole('button', { name: '下一可用控件' })).toHaveFocus();
+    expect(document.body).not.toHaveFocus();
   });
 
   test('adds dialog selections one at a time up to a configurable max of 4', async () => {

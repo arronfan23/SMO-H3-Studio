@@ -122,7 +122,7 @@ export function AudioInput({
   };
 
   return (
-    <div className="audio-input">
+    <div className="audio-input" data-media-picker-root>
       <div className="audio-input-actions">
         <button
           className="button button-secondary"
@@ -152,6 +152,8 @@ export function AudioInput({
         aria-label="音频拖放区"
         aria-disabled={disabled}
         aria-busy={selecting}
+        tabIndex={disabled ? -1 : 0}
+        data-media-picker-fallback
         data-drop-active={dropActive && !disabled ? 'true' : undefined}
         onDragOver={(event) => {
           event.preventDefault();

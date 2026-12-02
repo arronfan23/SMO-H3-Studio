@@ -260,6 +260,7 @@ export function AvatarsPage({
       <div className="avatars-layout">
         <form
           className="avatar-form"
+          data-media-picker-root
           onSubmit={(event) => {
             event.preventDefault();
             void save();
@@ -297,6 +298,8 @@ export function AvatarsPage({
             className="avatar-preview"
             role="group"
             aria-label="模特照片拖放区"
+            tabIndex={saving ? -1 : 0}
+            data-media-picker-fallback
             data-drop-active={dropActive ? 'true' : undefined}
             style={
               dropActive
