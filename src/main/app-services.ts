@@ -29,6 +29,7 @@ import { createSpeechGenerationHandler } from './speech-generation';
 import { SpeechProcessManager } from './speech-process';
 import { SpeechRuntime } from './speech-runtime';
 import { MediaComponentService } from './media-components';
+import { MediaAssetService } from './media-assets';
 import type { AudioConverter } from './audio-converter';
 import { RecordingService } from './recordings';
 import { detectHardware, recommendHardware } from './hardware';
@@ -559,6 +560,11 @@ export async function createAppServices(
       store,
       mediaRegistry,
     });
+    const assets = new MediaAssetService({
+      dataDirectory,
+      store,
+      mediaRegistry,
+    });
     const fileDialog = options.fileDialog ?? createTestFileDialog() ?? dialog;
     const files = new FileService({
       mediaRegistry,
@@ -859,6 +865,7 @@ export async function createAppServices(
       llmConfig,
       sanmao,
       sanmaoConfig,
+      assets,
       avatars,
       files,
       recordings,

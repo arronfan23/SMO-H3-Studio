@@ -12,6 +12,12 @@ const api: SmoApi = {
     update: (input) => ipcRenderer.invoke('avatars:update', input),
     delete: (id) => ipcRenderer.invoke('avatars:delete', { id }),
   },
+  assets: {
+    list: (input) => ipcRenderer.invoke('assets:list', input ?? {}),
+    import: (input) => ipcRenderer.invoke('assets:import', input),
+    rename: (input) => ipcRenderer.invoke('assets:rename', input),
+    delete: (input) => ipcRenderer.invoke('assets:delete', input),
+  },
   jobs: {
     start: (request) => ipcRenderer.invoke('jobs:start', request),
     retry: (id) => ipcRenderer.invoke('jobs:retry', { id }),

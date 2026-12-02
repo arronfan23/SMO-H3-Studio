@@ -27,6 +27,9 @@ import type {
   LlmProfile,
   LlmProfileView,
   LlmDiscoveryInput,
+  MediaAsset,
+  MediaAssetImportResult,
+  MediaAssetKind,
   Work,
 } from './types';
 import type {
@@ -101,6 +104,10 @@ export const IPC_CHANNELS = [
   'avatars:create',
   'avatars:update',
   'avatars:delete',
+  'assets:list',
+  'assets:import',
+  'assets:rename',
+  'assets:delete',
   'works:list',
   'works:delete',
   'works:rename',
@@ -502,6 +509,25 @@ export function createIpcSchema() {
       'avatars:delete',
       z.object({ id: nonEmptyString }).strict(),
     ),
+    requestSchema(
+      'assets:list',
+      z.object({ kind: z.enum(['image', 'audio']).optional() }).strict(),
+    ),
+    requestSchema(
+      'assets:import',
+      z.object({
+        kind: z.enum(['image', 'audio']),
+        filePaths: z.array(nonEmptyString),
+      }).strict(),
+    ),
+    requestSchema(
+      'assets:rename',
+      z.object({ id: nonEmptyString, name: nonEmptyString.max(120) }).strict(),
+    ),
+    requestSchema(
+      'assets:delete',
+      z.object({ id: nonEmptyString }).strict(),
+    ),
     requestSchema('works:list', emptyPayload),
     requestSchema(
       'works:delete',
@@ -568,6 +594,15 @@ export interface SmoApi {
     create(input: IpcPayload<'avatars:create'>): Promise<Avatar>;
     update(input: IpcPayload<'avatars:update'>): Promise<Avatar>;
     delete(id: string): Promise<void>;
+  };
+  readonly assets: {
+    list(input?: { kind?: MediaAssetKind }): Promise<MediaAsset[]>;
+    import(input: {
+      kind: MediaAssetKind;
+      filePaths: string[];
+    }): Promise<MediaAssetImportResult[]>;
+    rename(input: { id: string; name: string }): Promise<MediaAsset>;
+    delete(input: { id: string }): Promise<{ id: string }>;
   };
   readonly jobs: {
     start(request: GenerationRequest): Promise<GenerationStartResult>;

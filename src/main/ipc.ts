@@ -11,6 +11,7 @@ import type { SanmaoService } from './sanmao-service';
 import type { FileSanmaoConfigStore } from './sanmao-config';
 import type { Store } from './store';
 import type { MediaComponentService } from './media-components';
+import type { MediaAssetService } from './media-assets';
 import {
   createIpcSchema,
   IPC_CHANNELS,
@@ -82,6 +83,10 @@ export interface IpcServices {
   >;
   sanmaoConfig: FileSanmaoConfigStore;
   store: Pick<Store, 'listAvatars' | 'listWorks' | 'renameWork'>;
+  assets: Pick<
+    MediaAssetService,
+    'listMediaAssets' | 'importMediaAssets' | 'renameMediaAsset' | 'deleteMediaAsset'
+  >;
   avatars: Pick<AvatarService, 'createAvatar' | 'updateAvatar' | 'deleteAvatar'>;
   files: Pick<
     FileService,
@@ -293,6 +298,18 @@ async function dispatch(
     case 'avatars:delete':
       await services.avatars.deleteAvatar(request.payload.id);
       return undefined;
+    case 'assets:list':
+      return services.assets.listMediaAssets(request.payload.kind);
+    case 'assets:import':
+      return services.assets.importMediaAssets(request.payload);
+    case 'assets:rename':
+      return services.assets.renameMediaAsset(
+        request.payload.id,
+        request.payload.name,
+      );
+    case 'assets:delete':
+      await services.assets.deleteMediaAsset(request.payload.id);
+      return { id: request.payload.id };
     case 'works:list':
       return services.store.listWorks();
     case 'works:delete':

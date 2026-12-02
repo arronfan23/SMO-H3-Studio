@@ -1,12 +1,19 @@
 // @vitest-environment node
 
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { Store } from '../../src/main/store';
-import type { NewWork, VideoMode, WorkStatus } from '../../src/shared/types';
+import type {
+  MediaAsset,
+  MediaAssetKind,
+  NewWork,
+  VideoMode,
+  WorkStatus,
+} from '../../src/shared/types';
 
 const UUID_V4_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const temporaryDirectories: string[] = [];
@@ -95,6 +102,23 @@ function makeWork(avatarId: string, id = 'work-1'): NewWork {
     mode: 'text',
     outputPath: `works/${id}.mp4`,
     status: 'done',
+  };
+}
+
+function makeMediaAsset(
+  id = 'asset-image',
+  kind: MediaAssetKind = 'image',
+): Omit<MediaAsset, 'createdAt' | 'updatedAt'> {
+  const extension = kind === 'image' ? '.png' : '.mp3';
+  return {
+    id,
+    kind,
+    name: id,
+    originalName: `${id}${extension}`,
+    path: join(tmpdir(), 'smo-managed-assets', kind, `${id}${extension}`),
+    extension,
+    sizeBytes: 128,
+    sha256: createHash('sha256').update(id).digest('hex'),
   };
 }
 
@@ -228,6 +252,87 @@ describe('avatar library', () => {
       expect(store.listAvatars()).toEqual([avatar]);
       expect(store.listWorks()).toEqual([work]);
     }, makeTemporaryDatabasePath());
+  });
+});
+
+describe('media asset library', () => {
+  test('creates, finds, and filters image and audio records', () => {
+    withStore((store) => {
+      const image = store.createMediaAsset(makeMediaAsset('image-one'));
+      const audio = store.createMediaAsset(makeMediaAsset('audio-one', 'audio'));
+
+      expect(image).toMatchObject(makeMediaAsset('image-one'));
+      expect(audio).toMatchObject(makeMediaAsset('audio-one', 'audio'));
+      expectIsoTimestamp(image.createdAt);
+      expect(image.updatedAt).toBe(image.createdAt);
+      expect(store.findMediaAsset(image.id)).toEqual(image);
+      expect(store.findMediaAsset('missing')).toBeNull();
+      expect(store.listMediaAssets('image')).toEqual([image]);
+      expect(store.listMediaAssets('audio')).toEqual([audio]);
+      expect(store.listMediaAssets()).toHaveLength(2);
+    });
+  });
+
+  test('enforces same-kind hashes while allowing the same hash in another kind', () => {
+    withStore((store) => {
+      const image = store.createMediaAsset(makeMediaAsset('image-one'));
+
+      expect(() =>
+        store.createMediaAsset({
+          ...makeMediaAsset('image-two'),
+          sha256: image.sha256,
+        }),
+      ).toThrow(/UNIQUE constraint failed: media_assets/i);
+
+      const audio = store.createMediaAsset({
+        ...makeMediaAsset('audio-one', 'audio'),
+        sha256: image.sha256,
+      });
+      expect(audio.sha256).toBe(image.sha256);
+      expect(store.listMediaAssets()).toHaveLength(2);
+    });
+  });
+
+  test('renames a media asset without changing its path or original metadata', () => {
+    vi.useFakeTimers();
+
+    withStore((store) => {
+      vi.setSystemTime('2026-12-02T08:00:00.000Z');
+      const asset = store.createMediaAsset(makeMediaAsset());
+      vi.setSystemTime('2026-12-02T09:00:00.000Z');
+
+      const renamed = store.renameMediaAsset(asset.id, '  New display name  ');
+
+      expect(renamed).toEqual({
+        ...asset,
+        name: 'New display name',
+        updatedAt: '2026-12-02T09:00:00.000Z',
+      });
+      expect(store.findMediaAsset(asset.id)).toEqual(renamed);
+    });
+  });
+
+  test('deletes an unreferenced media asset and rejects an unknown id', () => {
+    withStore((store) => {
+      const asset = store.createMediaAsset(makeMediaAsset());
+
+      expect(store.deleteMediaAsset(asset.id)).toEqual(asset);
+      expect(store.findMediaAsset(asset.id)).toBeNull();
+      expect(() => store.deleteMediaAsset(asset.id)).toThrow(/not found/i);
+    });
+  });
+
+  test('retains media assets after closing and reopening the database', () => {
+    const databasePath = makeTemporaryDatabasePath();
+    const asset = withStore(
+      (store) => store.createMediaAsset(makeMediaAsset('persistent-image')),
+      databasePath,
+    );
+
+    withStore((store) => {
+      expect(store.listMediaAssets()).toEqual([asset]);
+      expect(store.findMediaAsset(asset.id)).toEqual(asset);
+    }, databasePath);
   });
 });
 
@@ -553,6 +658,33 @@ describe('work rename', () => {
 });
 
 describe('schema initialization', () => {
+  test('adds media_assets to a legacy database without losing avatars or works', () => {
+    const databasePath = makeTemporaryDatabasePath();
+    createLegacyDatabase(databasePath);
+
+    withStore((store) => {
+      expect(store.listMediaAssets()).toEqual([]);
+      expect(store.listAvatars().map((avatar) => avatar.id)).toEqual([
+        'avatar-legacy',
+      ]);
+      expect(store.getWork('legacy-text')?.id).toBe('legacy-text');
+    }, databasePath);
+
+    const database = new DatabaseSync(databasePath);
+    try {
+      expect(
+        database
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'media_assets'",
+          )
+          .all(),
+      ).toEqual([{ name: 'media_assets' }]);
+      expect(database.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    } finally {
+      database.close();
+    }
+  });
+
   test('migrates legacy 作品 fields and supports speech and image works', () => {
     const databasePath = makeTemporaryDatabasePath();
     createLegacyDatabase(databasePath);

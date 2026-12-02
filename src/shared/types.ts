@@ -65,6 +65,30 @@ export interface Avatar {
   createdAt: string;
 }
 
+export type MediaAssetKind = 'image' | 'audio';
+
+export interface MediaAsset {
+  id: string;
+  kind: MediaAssetKind;
+  name: string;
+  originalName: string;
+  path: string;
+  extension: string;
+  sizeBytes: number;
+  sha256: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type NewMediaAsset = Omit<MediaAsset, 'createdAt' | 'updatedAt'>;
+
+export interface MediaAssetImportResult {
+  asset: MediaAsset | null;
+  sourcePath: string;
+  error: string | null;
+  duplicate: boolean;
+}
+
 export type WorkStatus = 'pending' | 'running' | 'done' | 'failed';
 
 /** Real frame progress reported by ComfyUI (e.g. value 12 of max 24 frames). */

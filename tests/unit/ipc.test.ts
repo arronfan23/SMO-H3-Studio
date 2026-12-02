@@ -21,6 +21,7 @@ import {
 } from '../../src/main/ipc';
 import { JobCoordinator } from '../../src/main/jobs';
 import { LlmService } from '../../src/main/llm';
+import { MediaAssetService } from '../../src/main/media-assets';
 import { FileLlmConfigStore } from '../../src/main/llm-config';
 import { FileSanmaoConfigStore } from '../../src/main/sanmao-config';
 import { SanmaoService } from '../../src/main/sanmao-service';
@@ -38,6 +39,8 @@ import type {
   Avatar,
   HardwareInfo,
   ImageGenerationRequest,
+  MediaAsset,
+  MediaAssetImportResult,
   SpeechGenerationRequest,
   Work,
 } from '../../src/shared/types';
@@ -228,6 +231,11 @@ async function createHarness(overrides: Partial<IpcServices> = {}) {
   const hardwareWorkflows = new HardwareWorkflowStore({
     profilesDirectory: join(directory, 'workflow-profiles'),
   });
+  const assets = new MediaAssetService({
+    dataDirectory: directory,
+    store,
+    mediaRegistry,
+  });
   const services: IpcServices = {
     startGeneration: async () => ({ id: 'injected-job' }),
     speech: {
@@ -264,6 +272,7 @@ async function createHarness(overrides: Partial<IpcServices> = {}) {
     sanmao,
     sanmaoConfig,
     store,
+    assets,
     avatars: new AvatarService({
       avatarsDirectory: join(directory, 'avatars'),
       store,
@@ -310,6 +319,7 @@ async function createHarness(overrides: Partial<IpcServices> = {}) {
     llmConfig,
     registry,
     showOpenDialog,
+    mediaRegistry,
     services,
     store,
     invoke: (channel: IpcChannel, payload: unknown = {}) =>
@@ -956,6 +966,22 @@ describe('IPC input schema', () => {
     expect(
       schema.parse({ channel: 'avatars:delete', payload: { id: 'avatar-1' } }),
     ).toEqual({ channel: 'avatars:delete', payload: { id: 'avatar-1' } });
+    const assetRequests = [
+      { channel: 'assets:list', payload: {} },
+      { channel: 'assets:list', payload: { kind: 'image' } },
+      {
+        channel: 'assets:import',
+        payload: { kind: 'audio', filePaths: ['G:\\audio\\voice.mp3'] },
+      },
+      {
+        channel: 'assets:rename',
+        payload: { id: 'asset-1', name: 'Narration' },
+      },
+      { channel: 'assets:delete', payload: { id: 'asset-1' } },
+    ];
+    for (const request of assetRequests) {
+      expect(schema.parse(request)).toEqual(request);
+    }
     expect(
       schema.parse({ channel: 'works:delete', payload: { id: 'work-1' } }),
     ).toEqual({ channel: 'works:delete', payload: { id: 'work-1' } });
@@ -990,6 +1016,20 @@ describe('IPC input schema', () => {
     expect(hardware).toMatchObject({
       payload: { mode: 'text', profile: hardwareProfile },
     });
+  });
+
+  test.each([
+    { channel: 'assets:list', payload: { kind: 'video' } },
+    { channel: 'assets:list', payload: { kind: 'image', extra: true } },
+    { channel: 'assets:import', payload: { kind: 'image' } },
+    { channel: 'assets:import', payload: { kind: 'video', filePaths: [] } },
+    { channel: 'assets:import', payload: { kind: 'image', filePaths: [''] } },
+    { channel: 'assets:import', payload: { kind: 'image', filePaths: [42] } },
+    { channel: 'assets:rename', payload: { id: 'asset-1', name: ' ' } },
+    { channel: 'assets:rename', payload: { id: 'asset-1', name: 'x'.repeat(121) } },
+    { channel: 'assets:delete', payload: { id: 'asset-1', force: true } },
+  ])('rejects invalid media asset input: %j', (request) => {
+    expect(() => createIpcSchema().parse(request)).toThrow();
   });
 
   test("accepts hardware recommendation and reset requests", () => {
@@ -1729,6 +1769,59 @@ describe('main-process IPC handlers', () => {
     await expect(readFile(avatar.photoPath)).rejects.toThrow();
   });
 
+  test('imports, lists, renames, and deletes managed assets with per-file errors', async () => {
+    const harness = await createHarness();
+    const goodPath = join(harness.directory, 'good.png');
+    const badPath = join(harness.directory, 'unauthorized.png');
+    await writeFile(goodPath, 'good-image');
+    await writeFile(badPath, 'unauthorized-image');
+    await harness.mediaRegistry.authorizeSelectedImage(goodPath);
+
+    expect(IPC_CHANNELS).toEqual(expect.arrayContaining([
+      'assets:list',
+      'assets:import',
+      'assets:rename',
+      'assets:delete',
+    ]));
+    const imported = (await harness.invoke('assets:import', {
+      kind: 'image',
+      filePaths: [badPath, goodPath],
+    })) as MediaAssetImportResult[];
+
+    expect(imported).toHaveLength(2);
+    expect(imported[0]).toMatchObject({
+      asset: null,
+      sourcePath: badPath,
+      duplicate: false,
+    });
+    expect(imported[0]?.error).toMatch(/authorized|selected/i);
+    expect(imported[1]).toMatchObject({
+      sourcePath: goodPath,
+      error: null,
+      duplicate: false,
+    });
+    const asset = imported[1]?.asset as MediaAsset;
+    await expect(harness.invoke('assets:list', { kind: 'audio' })).resolves.toEqual([]);
+    await expect(harness.invoke('assets:list', { kind: 'image' })).resolves.toEqual([
+      asset,
+    ]);
+
+    const renamed = (await harness.invoke('assets:rename', {
+      id: asset.id,
+      name: '  IPC display name  ',
+    })) as MediaAsset;
+    const { updatedAt: previousUpdatedAt, ...unchangedAsset } = asset;
+    expect(renamed).toMatchObject({ ...unchangedAsset, name: 'IPC display name' });
+    expect(Date.parse(renamed.updatedAt)).toBeGreaterThanOrEqual(
+      Date.parse(previousUpdatedAt),
+    );
+    await expect(harness.invoke('assets:delete', { id: asset.id })).resolves.toEqual({
+      id: asset.id,
+    });
+    await expect(harness.invoke('assets:list')).resolves.toEqual([]);
+    await expect(readFile(goodPath)).resolves.toEqual(Buffer.from('good-image'));
+  });
+
   test('deletes works through the deleteWork service', async () => {
     const deleted: string[] = [];
     const harness = await createHarness({
@@ -2405,6 +2498,7 @@ describe('preload API', () => {
   test('exposes only the fixed domain methods', () => {
     expect(Object.keys(api).sort()).toEqual([
       'app',
+      'assets',
       'avatars',
       'comfy',
       'components',
@@ -2418,6 +2512,12 @@ describe('preload API', () => {
       'speech',
       'window',
       'works',
+    ]);
+    expect(Object.keys(api.assets).sort()).toEqual([
+      'delete',
+      'import',
+      'list',
+      'rename',
     ]);
     expect(Object.keys(api.avatars).sort()).toEqual(['create', 'delete', 'list', 'update']);
     expect(Object.keys(api.jobs).sort()).toEqual(['cancel', 'getState', 'retry', 'start']);
@@ -2479,6 +2579,32 @@ describe('preload API', () => {
       channel: 'app:getVersion',
       payload: {},
       call: (smo: SmoApi) => smo.app.getVersion(),
+    },
+    {
+      channel: 'assets:list',
+      payload: {},
+      call: (smo: SmoApi) => smo.assets.list(),
+    },
+    {
+      channel: 'assets:list',
+      payload: { kind: 'image' },
+      call: (smo: SmoApi) => smo.assets.list({ kind: 'image' }),
+    },
+    {
+      channel: 'assets:import',
+      payload: { kind: 'audio', filePaths: ['G:\\audio\\voice.mp3'] },
+      call: (smo: SmoApi) =>
+        smo.assets.import({ kind: 'audio', filePaths: ['G:\\audio\\voice.mp3'] }),
+    },
+    {
+      channel: 'assets:rename',
+      payload: { id: 'asset-1', name: 'Narration' },
+      call: (smo: SmoApi) => smo.assets.rename({ id: 'asset-1', name: 'Narration' }),
+    },
+    {
+      channel: 'assets:delete',
+      payload: { id: 'asset-1' },
+      call: (smo: SmoApi) => smo.assets.delete({ id: 'asset-1' }),
     },
     {
       channel: 'avatars:list',

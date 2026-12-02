@@ -2,12 +2,17 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   Avatar,
+  GenerationRequest,
+  MediaAsset,
+  MediaAssetKind,
+  NewMediaAsset,
   NewWork,
   Work,
   WorkMode,
   WorkStatus,
   WorkUpdate,
 } from '../shared/types';
+import { isAbsolute, resolve } from 'node:path';
 
 const WORK_COLUMN_NAMES = [
   'id',
@@ -33,6 +38,14 @@ const WORK_UPDATE_FIELDS = new Set([
   'error',
   'metadata',
 ]);
+const MEDIA_ASSET_COLUMNS = `
+  id, kind, name, originalName, path, extension, sizeBytes, sha256, createdAt, updatedAt
+`;
+const MEDIA_ASSET_KINDS = new Set<MediaAssetKind>(['image', 'audio']);
+const MEDIA_ASSET_EXTENSIONS: Record<MediaAssetKind, ReadonlySet<string>> = {
+  image: new Set(['.png', '.jpg', '.jpeg', '.webp']),
+  audio: new Set(['.wav', '.mp3', '.flac', '.ogg', '.m4a']),
+};
 
 function serializeMetadata(metadata: Work['metadata']): string | null {
   if (metadata === null) {
@@ -62,6 +75,77 @@ function toWork(row: Record<string, unknown>): Work {
         : (JSON.parse(row.metadata as string) as Work['metadata']),
     error: row.error as string | null,
   };
+}
+
+function toMediaAsset(row: Record<string, unknown>): MediaAsset {
+  return {
+    id: row.id as string,
+    kind: row.kind as MediaAssetKind,
+    name: row.name as string,
+    originalName: row.originalName as string,
+    path: row.path as string,
+    extension: row.extension as string,
+    sizeBytes: row.sizeBytes as number,
+    sha256: row.sha256 as string,
+    createdAt: row.createdAt as string,
+    updatedAt: row.updatedAt as string,
+  };
+}
+
+function createMediaAssetsTable(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS media_assets (
+      id TEXT PRIMARY KEY NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('image', 'audio')),
+      name TEXT NOT NULL,
+      originalName TEXT NOT NULL,
+      path TEXT NOT NULL UNIQUE,
+      extension TEXT NOT NULL,
+      sizeBytes INTEGER NOT NULL CHECK (sizeBytes >= 0),
+      sha256 TEXT NOT NULL,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL,
+      UNIQUE (kind, sha256)
+    );
+    CREATE INDEX IF NOT EXISTS media_assets_kind_created
+      ON media_assets (kind, createdAt DESC);
+  `);
+}
+
+function validateMediaAssetName(value: string, label: string, maximum: number): string {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`${label} must not be empty`);
+  }
+  if (trimmed.length > maximum || /[\x00-\x1F]/.test(trimmed)) {
+    throw new Error(`${label} contains invalid characters or is too long`);
+  }
+  return trimmed;
+}
+
+function sameFilePath(left: string, right: string): boolean {
+  const normalizedLeft = resolve(left);
+  const normalizedRight = resolve(right);
+  return process.platform === 'win32'
+    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
+    : normalizedLeft === normalizedRight;
+}
+
+function requestReferencesPath(request: unknown, assetPath: string): boolean {
+  if (request === null || typeof request !== 'object') {
+    return false;
+  }
+  const candidate = request as Record<string, unknown>;
+  const paths: unknown[] = [
+    candidate.audioPath,
+    candidate.referenceAudioPath,
+    ...(Array.isArray(candidate.referenceImagePaths)
+      ? candidate.referenceImagePaths
+      : []),
+  ];
+  return paths.some(
+    (path) => typeof path === 'string' && sameFilePath(path, assetPath),
+  );
 }
 
 function createWorksTable(db: DatabaseSync, tableName: 'works' | 'works_media'): void {
@@ -165,6 +249,7 @@ export class Store {
           migrateWorks(db, workColumns);
         }
       }
+      createMediaAssetsTable(db);
     } catch (error) {
       db.close();
       throw error;
@@ -205,6 +290,156 @@ export class Store {
         photoPath: row.photoPath as string,
         createdAt: row.createdAt as string,
       }));
+  }
+
+  createMediaAsset(input: NewMediaAsset): MediaAsset {
+    if (input.id.trim().length === 0) {
+      throw new Error('Media asset id must not be empty');
+    }
+    if (!MEDIA_ASSET_KINDS.has(input.kind)) {
+      throw new Error(`Invalid media asset kind: ${String(input.kind)}`);
+    }
+    const name = validateMediaAssetName(input.name, 'Media asset name', 120);
+    const originalName = validateMediaAssetName(
+      input.originalName,
+      'Media asset original name',
+      255,
+    );
+    if (
+      originalName === '.' ||
+      originalName === '..' ||
+      originalName.includes('/') ||
+      originalName.includes('\\')
+    ) {
+      throw new Error('Media asset original name must be a single file name');
+    }
+    if (input.path.trim().length === 0 || !isAbsolute(input.path)) {
+      throw new Error('Media asset path must be absolute');
+    }
+    if (!MEDIA_ASSET_EXTENSIONS[input.kind].has(input.extension)) {
+      throw new Error(`Unsupported ${input.kind} media asset extension`);
+    }
+    if (!Number.isSafeInteger(input.sizeBytes) || input.sizeBytes < 0) {
+      throw new Error('Media asset size must be a non-negative safe integer');
+    }
+    if (!/^[0-9a-f]{64}$/.test(input.sha256)) {
+      throw new Error('Media asset SHA256 must be 64 lowercase hexadecimal characters');
+    }
+
+    const timestamp = new Date().toISOString();
+    const asset: MediaAsset = {
+      ...input,
+      name,
+      originalName,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO media_assets (${MEDIA_ASSET_COLUMNS})
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        asset.id,
+        asset.kind,
+        asset.name,
+        asset.originalName,
+        asset.path,
+        asset.extension,
+        asset.sizeBytes,
+        asset.sha256,
+        asset.createdAt,
+        asset.updatedAt,
+      );
+    return asset;
+  }
+
+  listMediaAssets(kind?: MediaAssetKind): MediaAsset[] {
+    if (kind !== undefined && !MEDIA_ASSET_KINDS.has(kind)) {
+      throw new Error(`Invalid media asset kind: ${String(kind)}`);
+    }
+    const rows = kind === undefined
+      ? this.db
+          .prepare(
+            `SELECT ${MEDIA_ASSET_COLUMNS} FROM media_assets
+             ORDER BY createdAt DESC, rowid DESC`,
+          )
+          .all()
+      : this.db
+          .prepare(
+            `SELECT ${MEDIA_ASSET_COLUMNS} FROM media_assets
+             WHERE kind = ? ORDER BY createdAt DESC, rowid DESC`,
+          )
+          .all(kind);
+    return rows.map((row) => toMediaAsset(row));
+  }
+
+  findMediaAsset(id: string): MediaAsset | null {
+    const row = this.db
+      .prepare(`SELECT ${MEDIA_ASSET_COLUMNS} FROM media_assets WHERE id = ?`)
+      .get(id);
+    return row === undefined ? null : toMediaAsset(row);
+  }
+
+  renameMediaAsset(id: string, name: string): MediaAsset {
+    const trimmed = validateMediaAssetName(name, 'Media asset name', 120);
+    const asset = this.findMediaAsset(id);
+    if (asset === null) {
+      throw new Error(`Media asset not found: ${id}`);
+    }
+    const updatedAt = new Date().toISOString();
+    this.db
+      .prepare('UPDATE media_assets SET name = ?, updatedAt = ? WHERE id = ?')
+      .run(trimmed, updatedAt, id);
+    return { ...asset, name: trimmed, updatedAt };
+  }
+
+  assertMediaAssetNotReferenced(id: string): MediaAsset {
+    const asset = this.findMediaAsset(id);
+    if (asset === null) {
+      throw new Error(`Media asset not found: ${id}`);
+    }
+
+    const avatar = this.listAvatars().find((candidate) =>
+      sameFilePath(candidate.photoPath, asset.path),
+    );
+    if (avatar !== undefined) {
+      throw new Error(
+        `Media asset is referenced by avatar "${avatar.name}" (${avatar.id})`,
+      );
+    }
+
+    for (const work of this.listWorks()) {
+      if (work.status === 'done') {
+        continue;
+      }
+      const request = work.metadata?.request as GenerationRequest | undefined;
+      const referencedByRequest = requestReferencesPath(request, asset.path);
+      if (
+        (work.status === 'pending' || work.status === 'running') &&
+        (referencedByRequest ||
+          (work.outputPath !== null && sameFilePath(work.outputPath, asset.path)))
+      ) {
+        throw new Error(
+          `Media asset is referenced by active ${work.status} work "${work.id}"`,
+        );
+      }
+      if (work.status === 'failed' && referencedByRequest) {
+        throw new Error(
+          `Media asset is referenced by failed work "${work.id}" and is required for retry`,
+        );
+      }
+    }
+    return asset;
+  }
+
+  deleteMediaAsset(id: string): MediaAsset {
+    const asset = this.assertMediaAssetNotReferenced(id);
+    const result = this.db.prepare('DELETE FROM media_assets WHERE id = ?').run(id);
+    if (result.changes !== 1) {
+      throw new Error(`Media asset not found: ${id}`);
+    }
+    return asset;
   }
 
   updateAvatar(id: string, input: { name: string }): Avatar {
