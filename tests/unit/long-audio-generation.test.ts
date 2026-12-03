@@ -103,6 +103,7 @@ class SerialFakeComfy {
   readonly progressBySubmission = new Map<number, ComfyProgress[]>();
   readonly updatesBySubmission = new Map<number, ComfyExecutionUpdate[]>();
   readonly segmentOutputSources = new Map<number, string>();
+  readonly emptyHistorySubmissions = new Set<number>();
   readonly videoDurations = new Map<string, number>();
   private readonly expectedDurationByPrompt = new Map<string, number>();
   failAtSubmission?: number;
@@ -116,16 +117,21 @@ class SerialFakeComfy {
     input: Parameters<ComfyClient['uploadFile']>[0],
   ): Promise<string> {
     this.uploads.push(input);
-    return input.kind === 'audio' ? 'uploaded/voice.mp3' : 'uploaded/avatar.png';
+    if (input.kind === 'audio') return 'uploaded/voice.mp3';
+    return this.uploads.filter((upload) => upload.kind === 'image').length === 1
+      ? 'uploaded/avatar.png'
+      : 'uploaded/background.png';
   }
 
   async submit(workflow: unknown): Promise<ComfySubmitResult> {
     const promptId = `prompt-${this.submissions.length + 1}`;
     const graph = structuredClone(workflow) as WorkflowGraph;
     this.submissions.push(graph);
+    const sourceStart = graph['85']?.inputs.start_index ??
+      this.submissions[this.submissions.length - 2]?.['85']?.inputs.start_index;
     this.expectedDurationByPrompt.set(
       promptId,
-      graph['85']?.inputs.start_index === 24 ? 342 / 24 : 294 / 24,
+      sourceStart === 24 ? 342 / 24 : 294 / 24,
     );
     this.operations.push(`submit:${promptId}`);
     return { prompt_id: promptId, number: this.submissions.length, node_errors: {} };
@@ -159,11 +165,13 @@ class SerialFakeComfy {
 
   async history(promptId: string): Promise<ComfyOutputFile[]> {
     const submissionIndex = Number(promptId.slice('prompt-'.length)) - 1;
+    if (this.emptyHistorySubmissions.delete(submissionIndex)) return [];
+    const locked = this.submissions[submissionIndex]['background-output'] !== undefined;
     this.histories.push(promptId);
     this.operations.push(`history:${promptId}`);
     const directory = join(this.outputDirectory, 'SMO-H3');
     await mkdir(directory, { recursive: true });
-    const filename = `${promptId}.mp4`;
+    const filename = locked ? `locked-${promptId}.mp4` : `${promptId}.mp4`;
     const outputPath = join(directory, filename);
     const outputSource = this.segmentOutputSources.get(submissionIndex);
     if (outputSource !== undefined) {
@@ -180,7 +188,7 @@ class SerialFakeComfy {
     );
     return [
       {
-        nodeId: '65',
+        nodeId: locked ? 'background-output' : '65',
         kind: 'gifs',
         filename,
         subfolder: 'SMO-H3',
@@ -215,9 +223,11 @@ async function createHarness(
   const directory = await mkdtemp(join(tmpdir(), 'smo-h3-long-audio-'));
   const store = new Store(join(directory, 'studio.sqlite'));
   const photoPath = join(directory, 'avatar.png');
+  const backgroundPath = join(directory, 'background.png');
   const audioPath = join(directory, 'voice.mp3');
   await Promise.all([
     writeFile(photoPath, 'avatar-test-bytes'),
+    writeFile(backgroundPath, 'background-test-bytes'),
     writeFile(audioPath, 'audio-test-bytes'),
   ]);
   const avatar = store.createAvatar({ name: 'Lin', photoPath });
@@ -228,6 +238,7 @@ async function createHarness(
     outputDirectory,
   });
   await mediaRegistry.authorizeSelectedFile(audioPath);
+  await mediaRegistry.authorizeSelectedImage(backgroundPath);
   const comfy = new SerialFakeComfy(outputDirectory);
   const videoValidationCalls: Array<{
     filePath: string;
@@ -238,6 +249,10 @@ async function createHarness(
     if (!filePath.toLowerCase().endsWith('.mp4')) return 500;
     const filename = basename(filePath);
     if (filename === 'final.mp4') return 38;
+    if (filename === 'segment-2-locked.mp4') return 342 / 24;
+    if (filename.startsWith('segment-') && filename.endsWith('-locked.mp4')) {
+      return 294 / 24;
+    }
     if (filename === '002.mp4') return 342 / 24;
     if (filename === '000.mp4' || filename === '001.mp4') return 294 / 24;
     return comfy.videoDurations.get(filePath) ?? 294 / 24;
@@ -304,6 +319,9 @@ async function createHarness(
         execute: assemblyExecute,
       });
     },
+    longAudioBackgroundConcat: async (input) => {
+      await writeFile(input.outputPath, 'locked-background-video');
+    },
   });
   const retryWork = createRetryHandler({ store, mediaRegistry, startGeneration });
   const request: VideoGenerationRequest = {
@@ -325,6 +343,7 @@ async function createHarness(
     assemblyCalls,
     audioPath,
     avatar,
+    backgroundPath,
     comfy,
     directory,
     events,
@@ -362,7 +381,7 @@ async function waitForSettledWork(store: Store, id: string): Promise<Work> {
   await vi.waitFor(() => {
     const status = store.getWork(id)?.status;
     expect(status === 'done' || status === 'failed').toBe(true);
-  });
+  }, { timeout: 10_000, interval: 10 });
   return store.getWork(id)!;
 }
 
@@ -446,6 +465,60 @@ describe('long audio serial generation', () => {
     );
     expect(await readFile(work.outputPath!, 'utf8')).toBe('assembled-video');
     expect(harness.store.listWorks()).toHaveLength(1);
+  });
+
+  test('locks each long-audio segment onto the selected clean background', async () => {
+    const harness = await createHarness();
+
+    const { id } = await harness.startGeneration({
+      ...harness.request,
+      backgroundMode: 'locked' as const,
+      backgroundImagePath: harness.backgroundPath,
+    });
+    const work = await waitForSettledWork(harness.store, id);
+    expect(work.error).toBeNull();
+    expect(work.status).toBe('done');
+
+    expect(harness.comfy.uploads).toHaveLength(3);
+    expect(harness.comfy.submissions).toHaveLength(12);
+    const lockedWorkflows = harness.comfy.submissions.filter(
+      (graph) => graph['background-output'] !== undefined,
+    );
+    expect(lockedWorkflows).toHaveLength(9);
+    for (const [index, graph] of lockedWorkflows.entries()) {
+      const segmentIndex = Math.floor(index / 3);
+      expect(graph['background-image'].inputs.image).toBe('uploaded/background.png');
+      expect(graph['load-video'].inputs.video).toBe(
+        join(harness.outputDirectory, 'SMO-H3', `prompt-${segmentIndex * 4 + 1}.mp4`),
+      );
+      expect(graph['background-output'].inputs.filename_prefix).toContain(
+        `${id}/locked/segment-${segmentIndex}`,
+      );
+    }
+    expect(longAudio(work).phase).toBe('done');
+    expect(longAudio(work).segments.map((segment) => segment.status)).toEqual([
+      'done',
+      'done',
+      'done',
+    ]);
+  });
+
+  test('waits for batched background history instead of failing on unfinished batches', async () => {
+    const harness = await createHarness();
+    harness.comfy.emptyHistorySubmissions.add(1);
+    harness.comfy.emptyHistorySubmissions.add(3);
+    harness.comfy.emptyHistorySubmissions.add(5);
+
+    const { id } = await harness.startGeneration({
+      ...harness.request,
+      backgroundMode: 'locked' as const,
+      backgroundImagePath: harness.backgroundPath,
+    });
+    const work = await waitForSettledWork(harness.store, id);
+
+    expect(work.error).toBeNull();
+    expect(work.status).toBe('done');
+    expect(harness.comfy.submissions).toHaveLength(12);
   });
 
   test('keeps exactly 12 seconds on the existing single-prompt path', async () => {

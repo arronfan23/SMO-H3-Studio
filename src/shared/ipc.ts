@@ -208,6 +208,8 @@ const videoGenerationRequestSchema = z
     referenceImagePaths: z.array(nonEmptyString).max(9).default([]),
     audioPath: nonEmptyString.optional(),
     trimStart: nonNegativeFiniteNumber.optional(),
+    backgroundMode: z.literal('locked').optional(),
+    backgroundImagePath: nonEmptyString.optional(),
     retryOf: z.string().optional(),
   })
   .strict()
@@ -234,6 +236,35 @@ const videoGenerationRequestSchema = z
         code: 'custom',
         path: ['referenceImagePaths'],
         message: 'referenceImagePaths must be empty for audio generation',
+      });
+    }
+    if (request.backgroundMode === 'locked') {
+      if (request.mode !== 'audio') {
+        context.addIssue({
+          code: 'custom',
+          path: ['backgroundMode'],
+          message: 'Locked background is only available for audio digital humans',
+        });
+      }
+      if (request.duration <= 12) {
+        context.addIssue({
+          code: 'custom',
+          path: ['duration'],
+          message: 'Locked background requires audio longer than 12 seconds',
+        });
+      }
+      if (request.backgroundImagePath === undefined) {
+        context.addIssue({
+          code: 'custom',
+          path: ['backgroundImagePath'],
+          message: 'A clean background image is required when background is locked',
+        });
+      }
+    } else if (request.backgroundImagePath !== undefined) {
+      context.addIssue({
+        code: 'custom',
+        path: ['backgroundImagePath'],
+        message: 'backgroundImagePath requires locked background mode',
       });
     }
   }) satisfies z.ZodType<VideoGenerationRequest>;

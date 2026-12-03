@@ -21,6 +21,13 @@ import {
   audioSegmentFrameCount,
   type LongAudioPlan,
 } from './long-audio-plan';
+import {
+  concatLockedBackgroundChunks,
+  createLockedBackgroundWorkflow,
+  LOCKED_BACKGROUND_CHUNK_FRAMES,
+  LOCKED_BACKGROUND_OUTPUT_NODE,
+  type ConcatLockedBackgroundChunksInput,
+} from './locked-background';
 import type { SparkAcceleration } from './spark-acceleration';
 import { applySparkAcceleration } from './spark-acceleration';
 import {
@@ -49,6 +56,7 @@ type AudioRequest = VideoGenerationRequest & { mode: 'audio' };
 
 const VIDEO_DURATION_TOLERANCE_SECONDS = 1 / 24;
 const VIDEO_VALIDATION_TIMEOUT_MS = 30 * 60_000;
+const LOCKED_BACKGROUND_HISTORY_TIMEOUT_MS = 12 * 60_000;
 const execFileAsync = promisify(execFile);
 
 const defaultVideoValidationExecute: VideoAssemblyExecutor = async (
@@ -194,6 +202,10 @@ export interface RunLongAudioGenerationInput extends LongAudioGenerationCallback
   frozen: WorkflowGraph;
   image: string;
   audio: string;
+  background?: { image: string };
+  backgroundConcat?: (
+    input: ConcatLockedBackgroundChunksInput,
+  ) => Promise<void>;
   transitionStep: number;
   acceleration: SparkAcceleration;
   sourceAudioPath: string;
@@ -216,6 +228,30 @@ export interface RunLongAudioGenerationInput extends LongAudioGenerationCallback
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+async function waitForLockedBackgroundOutput(
+  input: Pick<
+    RunLongAudioGenerationInput,
+    'comfy' | 'throwIfCancelled'
+  >,
+  promptId: string,
+): Promise<ComfyOutputFile> {
+  const deadline = Date.now() + LOCKED_BACKGROUND_HISTORY_TIMEOUT_MS;
+  for (;;) {
+    input.throwIfCancelled();
+    const output = (await input.comfy.history(promptId)).find(
+      (file) =>
+        file.type === 'output' &&
+        file.nodeId === LOCKED_BACKGROUND_OUTPUT_NODE &&
+        file.filename.toLowerCase().endsWith('.mp4'),
+    );
+    if (output !== undefined) return output;
+    if (Date.now() >= deadline) {
+      throw new Error('Timed out waiting for the locked background MP4 history');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
 }
 
 function snapshot(metadata: LongAudioWorkMetadata): LongAudioWorkMetadata {
@@ -644,7 +680,7 @@ export async function runLongAudioGeneration(
           }
           const ratio = Math.min(1, Math.max(0, frame.value / frame.max));
           metadata.phase = 'sampling';
-          progress(index, ratio);
+          progress(index, input.background === undefined ? ratio : ratio * 0.8);
         },
         (update: ComfyExecutionUpdate) => {
           metadata.phase = phaseForUpdate(update);
@@ -657,13 +693,89 @@ export async function runLongAudioGeneration(
       input.throwIfCancelled();
       const files = await input.comfy.history(submitted.prompt_id);
       input.throwIfCancelled();
-      const outputPath = input.resolveOutputPath(input.selectOutput(files));
+      let outputPath = input.resolveOutputPath(input.selectOutput(files));
       segment.outputPath = outputPath;
       await validateSegmentVideo(
         outputPath,
         `Segment ${index} output`,
         planned,
       );
+      if (input.background !== undefined) {
+        input.throwIfCancelled();
+        const chunkCount = Math.ceil(
+          audioSegmentFrameCount(planned) / LOCKED_BACKGROUND_CHUNK_FRAMES,
+        );
+        const chunkPaths: string[] = [];
+        for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
+          const backgroundWorkflow = createLockedBackgroundWorkflow({
+            videoPath: outputPath,
+            backgroundImage: input.background.image,
+            outputPrefix: `SMO-H3/${input.workId}/locked/segment-${index}-chunk-${chunkIndex}`,
+            skipFirstFrames: chunkIndex * LOCKED_BACKGROUND_CHUNK_FRAMES,
+            frameLoadCap: LOCKED_BACKGROUND_CHUNK_FRAMES,
+          });
+          const backgroundSubmission = await input.comfy.submit(backgroundWorkflow);
+          input.onPromptSubmitted(backgroundSubmission.prompt_id);
+          segment.promptId = backgroundSubmission.prompt_id;
+          metadata.phase = 'backend-queued';
+          persist('backend-queued');
+          await input.interruptIfRequested();
+          input.throwIfCancelled();
+          await input.comfy.waitForCompletion(
+            backgroundSubmission.prompt_id,
+            (frame: ComfyProgress) => {
+              if (
+                !Number.isFinite(frame.value) ||
+                !Number.isFinite(frame.max) ||
+                frame.max <= 0
+              ) {
+                return;
+              }
+              const ratio = Math.min(1, Math.max(0, frame.value / frame.max));
+              metadata.phase = 'segment-finalizing';
+              progress(index, 0.8 + ((chunkIndex + ratio) / chunkCount) * 0.2);
+            },
+            (update: ComfyExecutionUpdate) => {
+              metadata.phase = phaseForUpdate(update);
+              persist(update.stage, update.queuePosition);
+            },
+          );
+          metadata.phase = 'segment-finalizing';
+          persist('finalizing');
+          input.throwIfCancelled();
+          const backgroundOutput = await waitForLockedBackgroundOutput(
+            input,
+            backgroundSubmission.prompt_id,
+          );
+          input.throwIfCancelled();
+          chunkPaths.push(input.resolveOutputPath(backgroundOutput));
+        }
+        input.onPromptFinished();
+        if (chunkPaths.length === 1) {
+          outputPath = chunkPaths[0];
+        } else {
+          outputPath = join(segmentDirectory, `segment-${index}-locked.mp4`);
+          if (input.backgroundConcat !== undefined) {
+            await input.backgroundConcat({
+              chunkPaths,
+              outputPath,
+              ffmpegPath: resolveFfmpegPath(),
+            });
+          } else {
+            await concatLockedBackgroundChunks({
+              chunkPaths,
+              outputPath,
+              ffmpegPath: resolveFfmpegPath(),
+            }, { signal: input.signal });
+          }
+        }
+        segment.outputPath = outputPath;
+        await validateSegmentVideo(
+          outputPath,
+          `Segment ${index} locked background output`,
+          planned,
+        );
+      }
       input.throwIfCancelled();
       const destination = segmentPath(index);
       if (resolve(outputPath) !== resolve(destination)) {

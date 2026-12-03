@@ -13,6 +13,9 @@ export interface VideoGenerationRequest {
   referenceImagePaths?: string[];
   audioPath?: string;
   trimStart?: number;
+  /** Long-audio only: composite each segment over a clean fixed background. */
+  backgroundMode?: 'locked';
+  backgroundImagePath?: string;
   retryOf?: string;
 }
 

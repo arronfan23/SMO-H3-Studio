@@ -3,6 +3,11 @@ import { useEffect, useState } from 'react';
 export const SEEN_VERSION_STORAGE_KEY = 'smo-h3-studio:seen-version';
 
 const RELEASE_NOTES: Record<string, string[]> = {
+  '0.6.8': [
+    '长音频数字人支持锁定背景，选择无人物背景图后保持同一画面环境。',
+    '按 6 秒分片进行人物抠像与合成，降低长视频的内存占用。',
+    '支持断点续作与失败重试，原始音频保持不变。',
+  ],
   '0.6.7': [
     '修复在 exFAT 移动硬盘上导入图像和音频时的 EISDIR 错误。',
     '素材导入继续禁止覆盖已有目标文件，原始文件保持不变。',

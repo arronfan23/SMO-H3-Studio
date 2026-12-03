@@ -1536,6 +1536,31 @@ describe('main-process IPC handlers', () => {
     ).rejects.toThrow();
   });
 
+  test('forwards locked background requests and rejects invalid background options', async () => {
+    const startGeneration = vi.fn(async () => ({ id: 'job-locked-background' }));
+    const harness = await createHarness({ startGeneration });
+    const video = {
+      ...generationRequest,
+      mode: 'audio' as const,
+      duration: 36,
+      audioPath: 'G:\\audio\\narration.mp3',
+      backgroundMode: 'locked' as const,
+      backgroundImagePath: 'G:\\assets\\clean-background.png',
+    };
+
+    await expect(harness.invoke('jobs:start', video)).resolves.toEqual({
+      id: 'job-locked-background',
+    });
+    expect(startGeneration).toHaveBeenCalledWith(video);
+    await expect(
+      harness.invoke('jobs:start', { ...video, backgroundImagePath: undefined }),
+    ).rejects.toThrow(/background/i);
+    await expect(
+      harness.invoke('jobs:start', { ...video, duration: 12 }),
+    ).rejects.toThrow(/12|background/i);
+    expect(startGeneration).toHaveBeenCalledTimes(1);
+  });
+
   test('cancels only the requested job through the real JobCoordinator', async () => {
     const harness = await createHarness();
     let cancellations = 0;

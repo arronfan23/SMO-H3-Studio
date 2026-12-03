@@ -15,6 +15,7 @@ import { AudioRecorder } from './AudioRecorder';
 import { JobStatus } from './JobStatus';
 import { StepNumberField } from './StepNumberField';
 import { GenerationResultPreview } from './GenerationResultPreview';
+import { ReferenceImagePicker } from './ReferenceImagePicker';
 import { StudioWorkspace } from './StudioWorkspace';
 import { AUTO_SKILL_OPTION, SKILL_OPTIONS } from './skill-options';
 import { useMediaUrl } from './useMediaUrl';
@@ -79,6 +80,8 @@ export function AudioDigitalHumanForm({
   const [duration, setDuration] = useState<number | ''>(0);
   const [seed, setSeed] = useState(42);
   const [steps, setSteps] = useState(6);
+  const [lockBackground, setLockBackground] = useState(false);
+  const [backgroundPaths, setBackgroundPaths] = useState<string[]>([]);
   const [options, setOptions] = useState<GenerationOptionsValue>(
     DEFAULT_GENERATION_OPTIONS,
   );
@@ -302,6 +305,10 @@ export function AudioDigitalHumanForm({
       setError('随机种子必须是非负整数。');
       return;
     }
+    if (lockBackground && backgroundPaths.length !== 1) {
+      setError('锁定背景前，请选择一张无人物的固定背景图。');
+      return;
+    }
 
     operationRef.current = 'generation';
     onGenerationPendingChange?.(true);
@@ -325,6 +332,12 @@ export function AudioDigitalHumanForm({
         duration: clip.duration,
         seed,
         steps,
+        ...(lockBackground
+          ? {
+              backgroundMode: 'locked' as const,
+              backgroundImagePath: backgroundPaths[0],
+            }
+          : {}),
       });
       setJobId(result.id);
       if (onJobStarted !== undefined) {
@@ -422,6 +435,34 @@ export function AudioDigitalHumanForm({
           将自动分 {longAudioSegmentCount} 段生成，最终总时长{' '}
           {(validClipSeconds + 2).toFixed(2)} 秒（含 2 秒定格）
         </p>
+      )}
+      {validClipSeconds !== null && validClipSeconds > 12 && (
+        <div className="field">
+          <label>
+            <input
+              type="checkbox"
+              checked={lockBackground}
+              disabled={submitting || busy || isGenerationPending || recordingBusy}
+              onChange={(event) => setLockBackground(event.target.checked)}
+            />
+            <span>锁定背景</span>
+          </label>
+          {lockBackground && (
+            <fieldset
+              className="reference-image-fieldset"
+              disabled={submitting || busy || isGenerationPending || recordingBusy}
+            >
+              <legend>固定背景（无人物）</legend>
+              <ReferenceImagePicker
+                paths={backgroundPaths}
+                max={1}
+                disabled={submitting || busy || isGenerationPending || recordingBusy}
+                onChange={setBackgroundPaths}
+                onError={setError}
+              />
+            </fieldset>
+          )}
+        </div>
       )}
       {audioUrl && (
         <audio

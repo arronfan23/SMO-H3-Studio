@@ -4137,6 +4137,35 @@ describe('audio digital human studio', () => {
     );
   });
 
+  test('locks a long audio digital human onto the selected clean background', async () => {
+    const audioPath = 'G:\\recordings\\locked-background.mp3';
+    const backgroundPath = 'G:\\assets\\clean-background.png';
+    smo.files.selectImage.mockResolvedValue(backgroundPath);
+    await renderLoadedAudio(audioPath, 36);
+    const panel = within(audioPanel());
+
+    fireEvent.click(panel.getByRole('checkbox', { name: '锁定背景' }));
+    const background = within(panel.getByRole('group', { name: '固定背景（无人物）' }));
+    fireEvent.click(background.getByRole('button', { name: '选择参考图' }));
+    await waitFor(() =>
+      expect(background.getByText('clean-background.png')).toBeInTheDocument(),
+    );
+    fireEvent.change(panel.getByLabelText('动作/画面提示词'), {
+      target: { value: '人物自然说话，镜头固定' },
+    });
+    fireEvent.click(panel.getByRole('button', { name: '生成视频' }));
+
+    await waitFor(() => expect(smo.jobs.start).toHaveBeenCalledTimes(1));
+    expect(smo.jobs.start).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: 'audio',
+        audioPath,
+        backgroundMode: 'locked',
+        backgroundImagePath: backgroundPath,
+      }),
+    );
+  });
+
   test('polishes the actual clip without media payloads and generates the edited result once', async () => {
     const audioPath = 'G:\\recordings\\polish.mp3';
     smo.llm.polish.mockResolvedValue({

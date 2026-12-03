@@ -16,6 +16,7 @@ import {
   runLongAudioGeneration,
 } from './long-audio-generation';
 import type { MediaRegistry } from './media';
+import type { ConcatLockedBackgroundChunksInput } from './locked-background';
 import type { Store } from './store';
 import { isSpeechGenerationRequest } from './speech-generation';
 import { isImageGenerationRequest } from './image-generation';
@@ -93,6 +94,9 @@ export interface GenerationHandlerOptions {
     input: AssembleLongAudioVideoInput,
     options?: AssembleLongAudioVideoOptions,
   ) => Promise<void>;
+  longAudioBackgroundConcat?: (
+    input: ConcatLockedBackgroundChunksInput,
+  ) => Promise<void>;
   videoValidationExecutor?: VideoAssemblyExecutor;
   ffmpegPath?: string | (() => string);
   modelDirectory?: string | (() => string);
@@ -154,6 +158,12 @@ function sanitizeRequest(request: VideoGenerationRequest): VideoGenerationReques
   if (request.trimStart !== undefined) {
     sanitized.trimStart = request.trimStart;
   }
+  if (request.backgroundMode !== undefined) {
+    sanitized.backgroundMode = request.backgroundMode;
+  }
+  if (request.backgroundImagePath !== undefined) {
+    sanitized.backgroundImagePath = request.backgroundImagePath;
+  }
   return sanitized;
 }
 
@@ -188,6 +198,12 @@ function validateRequest(request: VideoGenerationRequest): void {
   if (!Number.isInteger(request.steps) || request.steps < 1 || request.steps > 100) {
     throw new Error('Generation steps must be an integer between 1 and 100');
   }
+  if (request.backgroundMode === 'locked' && request.mode !== 'audio') {
+    throw new Error('Locked background is only available for audio digital humans');
+  }
+  if (request.backgroundMode === undefined && request.backgroundImagePath !== undefined) {
+    throw new Error('backgroundImagePath requires locked background mode');
+  }
   if (request.mode === 'text') {
     if (!Number.isFinite(request.duration) || request.duration < 4 || request.duration > 15) {
       throw new Error('Text duration must be between 4 and 15 seconds');
@@ -211,6 +227,17 @@ function validateRequest(request: VideoGenerationRequest): void {
     (!Number.isFinite(request.trimStart) || request.trimStart < 0)
   ) {
     throw new Error('Audio trimStart must be a finite non-negative number');
+  }
+  if (request.backgroundMode === 'locked') {
+    if (request.duration <= 12) {
+      throw new Error('Locked background requires audio longer than 12 seconds');
+    }
+    if (
+      typeof request.backgroundImagePath !== 'string' ||
+      request.backgroundImagePath.trim().length === 0
+    ) {
+      throw new Error('A clean background image is required when background is locked');
+    }
   }
 }
 
@@ -425,6 +452,10 @@ export function createGenerationHandler(
     const referenceImagePaths = request.mode === 'text'
       ? request.referenceImagePaths ?? []
       : [];
+    const backgroundImagePath = request.mode === 'audio' &&
+      request.backgroundMode === 'locked'
+      ? request.backgroundImagePath!
+      : undefined;
     const hasReferences = referenceImagePaths.length > 0;
     const avatar = hasReferences || request.avatarId === null
       ? null
@@ -481,6 +512,14 @@ export function createGenerationHandler(
           'Reference image path must be explicitly selected through files.selectImage',
         );
       }
+    }
+    if (
+      backgroundImagePath !== undefined &&
+      !(await mediaRegistry.isSelectedImage(backgroundImagePath))
+    ) {
+      throw new Error(
+        'Background image path must be explicitly selected through files.selectImage',
+      );
     }
     if (request.mode === 'audio') {
       const sourcePath = request.audioPath!;
@@ -723,6 +762,28 @@ export function createGenerationHandler(
               ? await comfy.uploadFile({ filePath: stagedAudioPath!, kind: 'audio' })
               : await uploadStagedAudio(comfy, stagedAudioPath!, remove)
             : undefined;
+        const backgroundImage = backgroundImagePath === undefined
+          ? undefined
+          : await (async () => {
+              const stagedPath = await stageReferenceImage(
+                backgroundImagePath,
+                workId,
+                9,
+                uploadsDirectory,
+                copy,
+                remove,
+                cleanupErrorReporter,
+              );
+              try {
+                return await comfy.uploadFile({ filePath: stagedPath, kind: 'image' });
+              } finally {
+                await cleanupStagedReference(
+                  stagedPath,
+                  remove,
+                  cleanupErrorReporter,
+                );
+              }
+            })();
         throwIfCancelled();
         const frozen = JSON.parse(
           await readFile(workflowPath, 'utf8'),
@@ -753,6 +814,10 @@ export function createGenerationHandler(
             acceleration,
             sourceAudioPath: stagedAudioPath!,
             outputDirectory,
+            ...(backgroundImage === undefined
+              ? {}
+              : { background: { image: backgroundImage } }),
+            backgroundConcat: options.longAudioBackgroundConcat,
             previousWorks: collectRetryChain(store, originalRetryOf),
             comfy,
             copyFile: copy,
@@ -992,6 +1057,21 @@ function isRetryableRequest(value: unknown): value is RetryableRequest {
   if (request.mode === 'audio' && request.audioPath === undefined) {
     return false;
   }
+  if (request.backgroundMode !== undefined && request.backgroundMode !== 'locked') {
+    return false;
+  }
+  if (request.backgroundMode === 'locked') {
+    if (
+      request.mode !== 'audio' ||
+      request.duration <= 12 ||
+      typeof request.backgroundImagePath !== 'string' ||
+      request.backgroundImagePath.trim().length === 0
+    ) {
+      return false;
+    }
+  } else if (request.backgroundImagePath !== undefined) {
+    return false;
+  }
   if (request.subtitles !== undefined && typeof request.subtitles !== 'boolean') {
     return false;
   }
@@ -1141,6 +1221,21 @@ export function createRetryHandler(
         throw error;
       }
       await mediaRegistry.authorizeSelectedFile(audioPath);
+    }
+    if (request.backgroundMode === 'locked') {
+      const backgroundImagePath = request.backgroundImagePath!;
+      try {
+        const backgroundStats = await stat(backgroundImagePath);
+        if (!backgroundStats.isFile()) {
+          throw new Error('Original background image is not a file');
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          throw new Error('Original background image is missing');
+        }
+        throw error;
+      }
+      await mediaRegistry.authorizeSelectedImage(backgroundImagePath);
     }
 
     return startGeneration(
