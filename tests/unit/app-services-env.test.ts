@@ -36,6 +36,7 @@ import * as downloadModule from '../../src/main/download';
 import { ImageModelService } from '../../src/main/image-model-service';
 import rawMediaComponentManifest from '../../resources/environment/media-components.json';
 import { audioSegmentFrameCount } from '../../src/main/long-audio-plan';
+import { loadImageModelRegistry } from '../../src/shared/image-models';
 
 const execFileAsync = promisify(execFile);
 const LONG_AUDIO_FFMPEG_PATH = process.env.SMO_FFMPEG_PATH ??
@@ -287,6 +288,17 @@ async function writeInstalledImageComponents(modelDirectory: string): Promise<vo
     await writeFile(destination, '');
     // Startup restoration only stats these files; sparse files avoid large fixtures.
     await truncate(destination, file.size);
+  }
+}
+
+async function writeInstalledImageModels(modelDirectory: string): Promise<void> {
+  for (const model of loadImageModelRegistry()) {
+    for (const file of model.files) {
+      const destination = join(dirname(modelDirectory), ...file.path.split('/'));
+      await mkdir(dirname(destination), { recursive: true });
+      await writeFile(destination, '');
+      await truncate(destination, file.size);
+    }
   }
 }
 
@@ -878,6 +890,78 @@ describe('createAppServices environment integration', () => {
     await services.environment.validate();
     expect(objectInfoSpy.mock.calls.length).toBe(inspectionsAfterRestore + 1);
     expect(download).not.toHaveBeenCalled();
+  });
+
+  test('restores every image model from the activated health cache without more objectInfo requests', async () => {
+    const dataDirectory = await useDataDirectory();
+    const modelDirectory = join(dataDirectory, 'models', 'diffusion_models');
+    await writeMediaEnvironmentConfig(dataDirectory, modelDirectory);
+    await writeVerifiedRuntime(join(dataDirectory, 'runtime', 'sm120'));
+    await writeInstalledImageModels(modelDirectory);
+    const requiredNodes = new Set([
+      ...REQUIRED_COMFY_NODES,
+      'MiniMaxH3SparkAttentionSM120',
+      ...REQUIRED_IMAGE_COMFY_NODES,
+      ...loadImageModelRegistry().flatMap((model) => model.requiredNodes),
+    ]);
+    const upstream = await startHttpServer({
+      objectInfo: Object.fromEntries([...requiredNodes].map((node) => [node, {}])),
+    });
+    cleanups.push(() => upstream.close());
+    const objectInfo = vi.spyOn(ComfyClient.prototype, 'objectInfo');
+    cleanups.push(() => objectInfo.mockRestore());
+    const download = vi.spyOn(downloadModule, 'downloadFile').mockRejectedValue(
+      new Error('Unexpected image model download'),
+    );
+    cleanups.push(() => download.mockRestore());
+    const services = await createAppServices({
+      dataDirectory,
+      comfyBaseUrl: upstream.baseUrl,
+    });
+    cleanups.push(() => services.close());
+
+    await services.environment.validate();
+    const activationInspections = objectInfo.mock.calls.length;
+    expect(activationInspections).toBe(1);
+    await vi.waitFor(() => {
+      for (const { id } of services.imageModels.list()) {
+        expect(services.imageModels.getState(id).status).toBe('ready');
+      }
+    });
+    expect(objectInfo).toHaveBeenCalledTimes(activationInspections);
+
+    await Promise.all(
+      services.imageModels.list().map(({ id }) => services.imageModels.restore(id)),
+    );
+    expect(objectInfo).toHaveBeenCalledTimes(activationInspections);
+    expect(download).not.toHaveBeenCalled();
+  });
+
+  test('fails closed without objectInfo requests when restore has no activated health cache', async () => {
+    const dataDirectory = await useDataDirectory();
+    const modelDirectory = join(dataDirectory, 'models', 'diffusion_models');
+    await writeMediaEnvironmentConfig(dataDirectory, modelDirectory);
+    await writeInstalledImageModels(modelDirectory);
+    const upstream = await startHttpServer({
+      objectInfo: Object.fromEntries(
+        REQUIRED_IMAGE_COMFY_NODES.map((node) => [node, {}]),
+      ),
+    });
+    cleanups.push(() => upstream.close());
+    const objectInfo = vi.spyOn(ComfyClient.prototype, 'objectInfo');
+    cleanups.push(() => objectInfo.mockRestore());
+    const services = await createAppServices({
+      dataDirectory,
+      comfyBaseUrl: upstream.baseUrl,
+    });
+    cleanups.push(() => services.close());
+
+    await expect(services.imageModels.restore('qwen-image-2.1')).resolves.toMatchObject({
+      status: 'failed',
+      error: expect.stringMatching(/cache|health|validat/i),
+      active: false,
+    });
+    expect(objectInfo).not.toHaveBeenCalled();
   });
 
   test('restores image components after a no-config environment installation completes', async () => {

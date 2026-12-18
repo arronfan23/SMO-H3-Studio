@@ -1,6 +1,9 @@
 import { downloadFile as defaultDownloadFile } from './download';
 import type { ImageRuntimeInspection } from './environment-setup';
-import { MediaComponentService } from './media-components';
+import {
+  MediaComponentService,
+  type ImageRuntimeInspectionContext,
+} from './media-components';
 import {
   IMAGE_MODEL_IDS,
   loadImageModelRegistry,
@@ -28,6 +31,7 @@ export interface ImageModelServiceOptions {
   modelDirectory: string | (() => string);
   inspectImageRuntime: (
     definition: ImageModelDefinition,
+    context: ImageRuntimeInspectionContext,
   ) => ImageRuntimeInspection | Promise<ImageRuntimeInspection>;
   definitions?: ImageModelDefinition[];
   downloadFile?: DownloadFile;
@@ -38,7 +42,6 @@ export class ImageModelService {
   private readonly definitions: ImageModelDefinition[];
   private readonly adapters = new Map<ImageModelId, ComponentAdapter>();
   private readonly installFlights = new Map<ImageModelId, InstallFlight>();
-  private readonly cancelledQueuedInstalls = new Set<ImageModelId>();
   private externalInstallTail: Promise<void> = Promise.resolve();
 
   constructor(options: ImageModelServiceOptions) {
@@ -73,7 +76,8 @@ export class ImageModelService {
               },
             },
           },
-          inspectImageRuntime: () => options.inspectImageRuntime(definition),
+          inspectImageRuntime: (context) =>
+            options.inspectImageRuntime(definition, context),
           ...(options.downloadFile ? { downloadFile: options.downloadFile } : {}),
           ...(options.downloadRetryDelay
             ? { downloadRetryDelay: options.downloadRetryDelay }
@@ -94,18 +98,18 @@ export class ImageModelService {
 
   getState(modelId: ImageModelId): ImageModelState {
     const state = this.snapshot(modelId, this.adapter(modelId).getState('image'));
-    if (this.cancelledQueuedInstalls.has(modelId)) {
-      return {
-        ...state,
-        status: 'missing',
-        downloadedBytes: 0,
-        currentFile: null,
-        error: null,
-        active: false,
-      };
-    }
     const flight = this.installFlights.get(modelId);
     if (flight && !flight.started) {
+      if (flight.controller.signal.aborted) {
+        return {
+          ...state,
+          status: 'missing',
+          downloadedBytes: 0,
+          currentFile: null,
+          error: null,
+          active: false,
+        };
+      }
       return {
         ...state,
         status: 'installing',
@@ -119,7 +123,6 @@ export class ImageModelService {
   }
 
   async restore(modelId: ImageModelId): Promise<ImageModelState> {
-    this.cancelledQueuedInstalls.delete(modelId);
     const flight = this.installFlights.get(modelId);
     if (flight?.promise) await flight.promise.catch(() => undefined);
     const state = await this.adapter(modelId).restore('image');
@@ -134,7 +137,6 @@ export class ImageModelService {
   cancel(modelId: ImageModelId): void {
     const flight = this.installFlights.get(modelId);
     if (flight) {
-      if (!flight.started) this.cancelledQueuedInstalls.add(modelId);
       flight.controller.abort(
         new Error(`Image model ${modelId} installation cancelled`),
       );
@@ -146,14 +148,24 @@ export class ImageModelService {
 
   cancelAll(): void {
     for (const modelId of IMAGE_MODEL_IDS) {
-      const state = this.getState(modelId);
+      const hasInstallFlight = this.installFlights.has(modelId);
+      const adapterState = this.adapter(modelId).getState('image');
       // Preserve the legacy Qwen close hook; idle external adapters need no signal.
       if (
         modelId === 'qwen-image-2.1' ||
-        state.active ||
-        state.status === 'checking'
+        hasInstallFlight ||
+        adapterState.active ||
+        adapterState.status === 'checking'
       ) {
         this.cancel(modelId);
+        const flight = this.installFlights.get(modelId);
+        if (
+          flight &&
+          !flight.started &&
+          adapterState.status === 'checking'
+        ) {
+          this.adapter(modelId).cancel('image');
+        }
       }
     }
   }
@@ -200,7 +212,6 @@ export class ImageModelService {
     if (this.installFlights.has(modelId)) {
       throw new Error(`Image model ${modelId} is already installing`);
     }
-    this.cancelledQueuedInstalls.delete(modelId);
     const previous = this.externalInstallTail;
     let release!: () => void;
     const turn = new Promise<void>((resolveTurn) => {

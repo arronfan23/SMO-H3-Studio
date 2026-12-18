@@ -28,7 +28,10 @@ import { createImageGenerationHandler } from './image-generation';
 import { createSpeechGenerationHandler } from './speech-generation';
 import { SpeechProcessManager } from './speech-process';
 import { SpeechRuntime } from './speech-runtime';
-import { MediaComponentService } from './media-components';
+import {
+  MediaComponentService,
+  type ImageRuntimeInspectionContext,
+} from './media-components';
 import { ImageModelService } from './image-model-service';
 import { MediaAssetService } from './media-assets';
 import type { AudioConverter } from './audio-converter';
@@ -200,6 +203,7 @@ export interface EnvironmentStartBackendAdapterOptions {
   activePaths: EnvironmentPaths;
   getActiveManager: () => ComfyProcessManager | undefined;
   setActiveManager: (manager: ComfyProcessManager) => void;
+  onObjectInfo?: (objectInfo: Record<string, unknown>) => void;
   startupEvidenceTimeoutMs?: number;
   killProcessTree?: (pid: number) => Promise<void>;
   createManager?: (
@@ -421,6 +425,7 @@ export function createEnvironmentStartBackend(
         adapter.activePaths.modelDirectory = input.modelDirectory;
         adapter.activePaths.outputDirectory = input.outputDirectory;
         await previous?.close();
+        adapter.onObjectInfo?.(objectInfo);
       } catch (error) {
         if (previous !== undefined) {
           adapter.setActiveManager(previous);
@@ -547,6 +552,42 @@ export async function createAppServices(
   let speechProcess: SpeechProcessManager | undefined;
   let sanmao: SanmaoService | undefined;
   const activeEnvironmentPaths: EnvironmentPaths = { ...environmentPaths };
+  let activatedImageRuntime: {
+    runtimeRoot: string;
+    modelDirectory: string;
+    objectInfo: Record<string, unknown>;
+  } | undefined;
+  const cacheImageRuntimeObjectInfo = (
+    objectInfo: Record<string, unknown>,
+  ): void => {
+    activatedImageRuntime = {
+      runtimeRoot: activeEnvironmentPaths.runtimeRoot,
+      modelDirectory: activeEnvironmentPaths.modelDirectory,
+      objectInfo,
+    };
+  };
+  const resolveImageRuntimeObjectInfo = async (
+    operation: ImageRuntimeInspectionContext['operation'],
+  ): Promise<Record<string, unknown>> => {
+    if (operation === 'restore') {
+      const cached = activatedImageRuntime;
+      if (
+        !cached ||
+        !sameRuntimeRoot(cached.runtimeRoot, activeEnvironmentPaths.runtimeRoot) ||
+        !sameRuntimeRoot(cached.modelDirectory, activeEnvironmentPaths.modelDirectory)
+      ) {
+        throw new Error(
+          'Image runtime health cache is unavailable for the current environment; ' +
+            'validate the environment before restoring image models',
+        );
+      }
+      return cached.objectInfo;
+    }
+
+    const objectInfo = await comfy!.objectInfo();
+    cacheImageRuntimeObjectInfo(objectInfo);
+    return objectInfo;
+  };
 
   try {
     await hardwareWorkflows.load();
@@ -625,6 +666,7 @@ export async function createAppServices(
       setActiveManager: (manager) => {
         activeComfyProcess = manager;
       },
+      onObjectInfo: cacheImageRuntimeObjectInfo,
     });
     const setup = new EnvironmentSetupService({
       store: environmentStore,
@@ -724,15 +766,15 @@ export async function createAppServices(
     mediaComponents = new MediaComponentService({
       dataDirectory,
       modelDirectory: () => activeEnvironmentPaths.modelDirectory,
-      inspectImageRuntime: async () =>
-        inspectImageRuntime(await comfy!.objectInfo()),
+      inspectImageRuntime: async ({ operation }) =>
+        inspectImageRuntime(await resolveImageRuntimeObjectInfo(operation)),
     });
     imageModels = new ImageModelService({
       dataDirectory,
       mediaComponents,
       modelDirectory: () => activeEnvironmentPaths.modelDirectory,
-      inspectImageRuntime: async (definition) => {
-        const objectInfo = await comfy!.objectInfo();
+      inspectImageRuntime: async (definition, { operation }) => {
+        const objectInfo = await resolveImageRuntimeObjectInfo(operation);
         const missingNodes = definition.requiredNodes.filter(
           (node) => !Object.hasOwn(objectInfo, node),
         );

@@ -438,9 +438,11 @@ describe('ImageModelService', () => {
     });
     expect(inspect).toHaveBeenCalledWith(
       expect.objectContaining({ id: 'krea2-turbo', requiredNodes: definitions[1].requiredNodes }),
+      { operation: 'restore' },
     );
     expect(inspect).toHaveBeenCalledWith(
       expect.objectContaining({ id: 'anima-turbo', requiredNodes: definitions[2].requiredNodes }),
+      { operation: 'restore' },
     );
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -579,4 +581,61 @@ describe('ImageModelService', () => {
     await expect(retry).resolves.toMatchObject({ status: 'ready' });
     expect(maximumSharedWriters).toBe(1);
   });
+
+  test.each([
+    { cancelAll: false, expectedStatus: 'ready' as const },
+    { cancelAll: true, expectedStatus: 'missing' as const },
+  ])(
+    'uses current adapter state after queued cancellation when cancelAll=$cancelAll',
+    async ({ cancelAll, expectedStatus }) => {
+      const inspections: Array<ReturnType<typeof deferred<ImageRuntimeInspection>>> = [];
+      const inspect: InspectRuntime = (definition) => {
+        if (definition.id !== 'krea2-turbo') {
+          return { missingNodes: [], error: null };
+        }
+        const inspection = deferred<ImageRuntimeInspection>();
+        inspections.push(inspection);
+        return inspection.promise;
+      };
+      const downloadStarted = deferred();
+      const download: DownloadFile = async (options) => {
+        downloadStarted.resolve();
+        return new Promise((_, reject) => {
+          const abort = () => reject(options.signal?.reason ?? new Error('cancelled'));
+          if (options.signal?.aborted) abort();
+          options.signal?.addEventListener('abort', abort, { once: true });
+        });
+      };
+      const harness = createHarness({ download, inspect });
+      await writeInstalledFiles(harness.definitions[1]);
+
+      const animaInstall = harness.service.install('anima-turbo');
+      await downloadStarted.promise;
+      const restoring = harness.service.restore('krea2-turbo');
+      await vi.waitFor(() => expect(inspections).toHaveLength(1));
+      const queued = harness.service.install('krea2-turbo');
+      await harness.service.cancel('krea2-turbo');
+      if (cancelAll) harness.service.cancelAll();
+      await expect(queued).rejects.toThrow(/cancelled/i);
+
+      inspections[0].resolve({ missingNodes: [], error: null });
+      let restoreError: unknown;
+      const restored = await restoring.catch((error: unknown) => {
+        restoreError = error;
+        return null;
+      });
+      if (!cancelAll) harness.service.cancel('anima-turbo');
+      await expect(animaInstall).rejects.toThrow(/cancelled/i);
+
+      if (cancelAll) {
+        expect(restored).toBeNull();
+        expect(restoreError).toBeInstanceOf(Error);
+        expect((restoreError as Error).message).toMatch(/cancel/i);
+      } else {
+        expect(restoreError).toBeUndefined();
+        expect(restored).toMatchObject({ status: 'ready' });
+      }
+      expect(harness.service.getState('krea2-turbo').status).toBe(expectedStatus);
+    },
+  );
 });

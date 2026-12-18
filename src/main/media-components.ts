@@ -252,10 +252,16 @@ export type ParsedMediaComponentManifest = Omit<MediaComponentManifest, 'compone
 export interface MediaComponentServiceOptions {
   dataDirectory: string;
   modelDirectory?: string | (() => string);
-  inspectImageRuntime?: () => ImageRuntimeInspection | Promise<ImageRuntimeInspection>;
+  inspectImageRuntime?: (
+    context: ImageRuntimeInspectionContext,
+  ) => ImageRuntimeInspection | Promise<ImageRuntimeInspection>;
   manifest?: unknown;
   downloadFile?: typeof defaultDownloadFile;
   downloadRetryDelay?: (attempt: number) => Promise<void>;
+}
+
+export interface ImageRuntimeInspectionContext {
+  operation: 'restore' | 'install' | 'refresh';
 }
 
 interface InstallFlight {
@@ -492,6 +498,7 @@ export class MediaComponentService {
   private async inspectRuntime(
     component: TargetedMediaComponentDefinition,
     signal: AbortSignal,
+    operation: ImageRuntimeInspectionContext['operation'],
   ): Promise<void> {
     if (component.id !== 'image') return;
     const inspect = this.options.inspectImageRuntime;
@@ -499,7 +506,7 @@ export class MediaComponentService {
       throw new Error('Image runtime inspection is required before the component can be ready');
     }
     signal.throwIfAborted();
-    const inspection = await inspect();
+    const inspection = await inspect({ operation });
     signal.throwIfAborted();
     if (inspection.missingNodes.length > 0) {
       throw new Error(inspection.error ?? '运行时需要支持 Qwen Image 2.1');
@@ -566,7 +573,7 @@ export class MediaComponentService {
     }
 
     this.assertRestoreCurrent(flight);
-    await this.inspectRuntime(component, signal);
+    await this.inspectRuntime(component, signal, 'restore');
     this.assertRestoreCurrent(flight);
     if (component.id === 'image') {
       this.readyModelDirectory = modelDirectory
@@ -590,7 +597,7 @@ export class MediaComponentService {
     const { id, files, totalBytes } = component;
     const { signal } = flight.controller;
     const modelDirectory = this.requireInstallModelDirectory(component);
-    await this.inspectRuntime(component, signal);
+    await this.inspectRuntime(component, signal, 'install');
     let completedBytes = 0;
     let displayedBytes = 0;
 
@@ -678,7 +685,7 @@ export class MediaComponentService {
 
     signal.throwIfAborted();
     // Reload ComfyUI's cached model choices after image files are in place.
-    await this.inspectRuntime(component, signal);
+    await this.inspectRuntime(component, signal, 'refresh');
     if (component.id === 'image') {
       this.readyModelDirectory = modelDirectory
         ? this.modelDirectoryKey(modelDirectory)
