@@ -758,6 +758,70 @@ describe('createAppServices environment integration', () => {
     expect(upstream.objectInfoCalls).toBe(2);
   });
 
+  test('restores new Qwen files after cancelling a legacy image install during a model directory switch', async () => {
+    const dataDirectory = await useDataDirectory();
+    const oldModelDirectory = join(dataDirectory, 'old-models', 'diffusion_models');
+    const newModelDirectory = join(dataDirectory, 'new-models', 'diffusion_models');
+    await writeMediaEnvironmentConfig(dataDirectory, oldModelDirectory);
+    await writeInstalledImageComponents(newModelDirectory);
+    const upstream = await startHttpServer({
+      objectInfo: Object.fromEntries(
+        REQUIRED_IMAGE_COMFY_NODES.map((node) => [node, {}]),
+      ),
+    });
+    cleanups.push(() => upstream.close());
+    let notifyDownloadStarted!: () => void;
+    const downloadStarted = new Promise<void>((resolve) => {
+      notifyDownloadStarted = resolve;
+    });
+    const download = vi.spyOn(downloadModule, 'downloadFile').mockImplementation(
+      async (options) => {
+        notifyDownloadStarted();
+        return new Promise<never>((_resolve, reject) => {
+          const abort = () => reject(options.signal?.reason ?? new Error('cancelled'));
+          if (options.signal?.aborted) abort();
+          options.signal?.addEventListener('abort', abort, { once: true });
+        });
+      },
+    );
+    cleanups.push(() => download.mockRestore());
+    const services = await createAppServices({
+      dataDirectory,
+      comfyBaseUrl: upstream.baseUrl,
+    });
+    cleanups.push(() => services.close());
+
+    const installing = services.components.install('image');
+    await downloadStarted;
+
+    // Change only the backing directory provider. The install and restore
+    // themselves still exercise the real public app-services state machines.
+    const qwenAdapter = (
+      services.imageModels as unknown as {
+        adapters: Map<string, {
+          options: { modelDirectory?: string | (() => string) };
+        }>;
+      }
+    ).adapters.get('qwen-image-2.1');
+    if (!qwenAdapter) throw new Error('Qwen adapter was not assembled');
+    qwenAdapter.options.modelDirectory = newModelDirectory;
+
+    services.imageModels.cancelAll();
+    const restoring = services.imageModels.restore('qwen-image-2.1');
+
+    await expect(installing).rejects.toThrow(/cancelled/i);
+    await expect(restoring).resolves.toMatchObject({
+      modelId: 'qwen-image-2.1',
+      status: 'ready',
+      active: false,
+    });
+    expect(services.components.getState('image').status).toBe('ready');
+    expect(services.imageModels.getState('qwen-image-2.1').status).toBe('ready');
+    expect(services.imageModels.getState('krea2-turbo').status).toBe('missing');
+    expect(services.imageModels.getState('anima-turbo').status).toBe('missing');
+    expect(download).toHaveBeenCalledTimes(1);
+  });
+
   test('restores installed image components only after an offline backend becomes ready', async () => {
     const dataDirectory = await useDataDirectory();
     const modelDirectory = join(dataDirectory, 'models', 'diffusion_models');

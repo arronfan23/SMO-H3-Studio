@@ -63,6 +63,7 @@ export const DEFAULT_OUTPUT_DIRECTORY =
 export const DEFAULT_COMFYUI_BASE_URL = 'http://127.0.0.1:8188';
 
 export interface AppServices extends IpcServices {
+  imageModels: ImageModelService;
   assets: MediaAssetService;
   store: Store;
   llmConfig: FileLlmConfigStore;
@@ -743,6 +744,32 @@ export async function createAppServices(
         };
       },
     });
+    const legacyQwenState = (
+      state: ReturnType<ImageModelService['getState']>,
+    ): ReturnType<MediaComponentService['getState']> => {
+      const { modelId: _modelId, ...legacyState } = state;
+      return legacyState;
+    };
+    // Legacy Qwen calls must share ImageModelService's flight registry.
+    // The wrapper retains the raw media service, so this cannot recurse.
+    const components: IpcServices['components'] = {
+      getState: (id) =>
+        id === 'image'
+          ? legacyQwenState(imageModels!.getState('qwen-image-2.1'))
+          : mediaComponents!.getState(id),
+      restore: (id) =>
+        id === 'image'
+          ? imageModels!.restore('qwen-image-2.1').then(legacyQwenState)
+          : mediaComponents!.restore(id),
+      install: (id) =>
+        id === 'image'
+          ? imageModels!.install('qwen-image-2.1').then(legacyQwenState)
+          : mediaComponents!.install(id),
+      cancel: (id) => {
+        if (id === 'image') imageModels!.cancel('qwen-image-2.1');
+        else mediaComponents!.cancel(id);
+      },
+    };
     void mediaComponents.restore('speech').catch(() => undefined);
     const restoreImageComponents = (environmentChanged: boolean): void => {
       if (environmentChanged) imageModels!.cancelAll();
@@ -901,7 +928,7 @@ export async function createAppServices(
           return callSpeechProcess((process) => process.capabilities(speechMode));
         },
       },
-      components: mediaComponents,
+      components,
       imageModels,
       store,
       comfy,
