@@ -22,7 +22,7 @@ import {
   DEFAULT_OUTPUT_DIRECTORY,
   DEFAULT_COMFYUI_BASE_URL,
 } from '../../src/main/app-services';
-import { ComfyClient } from '../../src/main/comfy';
+import { ComfyClient, type ComfyObjectInfo } from '../../src/main/comfy';
 import { ComfyProcessManager } from '../../src/main/comfy-process';
 import {
   EnvironmentSetupService,
@@ -31,7 +31,7 @@ import {
 } from '../../src/main/environment-setup';
 import { detectHardware } from '../../src/main/hardware';
 import type { EnvironmentBackendInput } from '../../src/main/environment-setup';
-import type { EnvironmentPaths } from '../../src/shared/environment';
+import type { EnvironmentConfig, EnvironmentPaths } from '../../src/shared/environment';
 import * as downloadModule from '../../src/main/download';
 import { ImageModelService } from '../../src/main/image-model-service';
 import rawMediaComponentManifest from '../../resources/environment/media-components.json';
@@ -300,6 +300,16 @@ async function writeInstalledImageModels(modelDirectory: string): Promise<void> 
       await truncate(destination, file.size);
     }
   }
+}
+
+function completeImageRuntimeObjectInfo(): ComfyObjectInfo {
+  const requiredNodes = new Set([
+    ...REQUIRED_COMFY_NODES,
+    'MiniMaxH3SparkAttentionSM120',
+    ...REQUIRED_IMAGE_COMFY_NODES,
+    ...loadImageModelRegistry().flatMap((model) => model.requiredNodes),
+  ]);
+  return Object.fromEntries([...requiredNodes].map((node) => [node, {}]));
 }
 
 describe('createAppServices defaults', () => {
@@ -962,6 +972,116 @@ describe('createAppServices environment integration', () => {
       active: false,
     });
     expect(objectInfo).not.toHaveBeenCalled();
+  });
+
+  test('does not let an older install refresh overwrite a newer same-environment health cache', async () => {
+    const dataDirectory = await useDataDirectory();
+    const modelDirectory = join(dataDirectory, 'models', 'diffusion_models');
+    await writeMediaEnvironmentConfig(dataDirectory, modelDirectory);
+    await writeVerifiedRuntime(join(dataDirectory, 'runtime', 'sm120'));
+    await writeInstalledImageModels(modelDirectory);
+    const completeObjectInfo = completeImageRuntimeObjectInfo();
+    const healthyObjectInfo = { ...completeObjectInfo };
+    delete healthyObjectInfo.ConditioningZeroOut;
+    let releaseStale!: (value: ComfyObjectInfo) => void;
+    const staleResponse = new Promise<ComfyObjectInfo>((resolve) => {
+      releaseStale = resolve;
+    });
+    const objectInfo = vi.spyOn(ComfyClient.prototype, 'objectInfo')
+      .mockResolvedValueOnce(completeObjectInfo)
+      .mockImplementationOnce(() => staleResponse)
+      .mockResolvedValueOnce(healthyObjectInfo);
+    cleanups.push(() => objectInfo.mockRestore());
+    const upstream = await startHttpServer();
+    cleanups.push(() => upstream.close());
+    const download = vi.spyOn(downloadModule, 'downloadFile').mockImplementation(
+      async (options) => ({
+        resumed: false,
+        bytes: options.expectedSize,
+        sha256: options.expectedSha256,
+      }),
+    );
+    cleanups.push(() => download.mockRestore());
+    const services = await createAppServices({
+      dataDirectory,
+      comfyBaseUrl: upstream.baseUrl,
+    });
+    cleanups.push(() => services.close());
+
+    const installing = services.imageModels.install('krea2-turbo');
+    await vi.waitFor(() => expect(objectInfo).toHaveBeenCalledTimes(2));
+    await services.environment.validate();
+    releaseStale(completeObjectInfo);
+    await installing;
+
+    await expect(services.imageModels.restore('krea2-turbo')).resolves.toMatchObject({
+      status: 'failed',
+      error: expect.stringMatching(/Krea/i),
+    });
+    expect(objectInfo).toHaveBeenCalledTimes(3);
+  });
+
+  test('invalidates an unfinished install refresh when a new model directory activates', async () => {
+    const dataDirectory = await useDataDirectory();
+    const oldModelDirectory = join(dataDirectory, 'old-models', 'diffusion_models');
+    const newModelDirectory = join(dataDirectory, 'new-models', 'diffusion_models');
+    await writeMediaEnvironmentConfig(dataDirectory, oldModelDirectory);
+    await writeVerifiedRuntime(join(dataDirectory, 'runtime', 'sm120'));
+    await writeInstalledImageModels(newModelDirectory);
+    const completeObjectInfo = completeImageRuntimeObjectInfo();
+    const healthyObjectInfo = { ...completeObjectInfo };
+    delete healthyObjectInfo.ConditioningZeroOut;
+    let releaseStale!: (value: ComfyObjectInfo) => void;
+    const staleResponse = new Promise<ComfyObjectInfo>((resolve) => {
+      releaseStale = resolve;
+    });
+    const objectInfo = vi.spyOn(ComfyClient.prototype, 'objectInfo')
+      .mockResolvedValueOnce(completeObjectInfo)
+      .mockImplementationOnce(() => staleResponse)
+      .mockResolvedValueOnce(healthyObjectInfo);
+    cleanups.push(() => objectInfo.mockRestore());
+    const upstream = await startHttpServer();
+    cleanups.push(() => upstream.close());
+    const download = vi.spyOn(downloadModule, 'downloadFile').mockImplementation(
+      async (options) => ({
+        resumed: false,
+        bytes: options.expectedSize,
+        sha256: options.expectedSha256,
+      }),
+    );
+    cleanups.push(() => download.mockRestore());
+    const originalValidate = EnvironmentSetupService.prototype.validate;
+    const validate = vi.spyOn(EnvironmentSetupService.prototype, 'validate').mockImplementation(
+      async function (this: EnvironmentSetupService) {
+        const holder = this as unknown as {
+          state: { config: EnvironmentConfig | null };
+        };
+        if (!holder.state.config) throw new Error('Ready config was not restored');
+        holder.state.config = {
+          ...holder.state.config,
+          modelDirectory: newModelDirectory,
+        };
+        return originalValidate.call(this);
+      },
+    );
+    cleanups.push(() => validate.mockRestore());
+    const services = await createAppServices({
+      dataDirectory,
+      comfyBaseUrl: upstream.baseUrl,
+    });
+    cleanups.push(() => services.close());
+
+    const installing = services.imageModels.install('krea2-turbo');
+    await vi.waitFor(() => expect(objectInfo).toHaveBeenCalledTimes(2));
+    await services.environment.validate();
+    releaseStale(completeObjectInfo);
+    await expect(installing).rejects.toThrow(/cancelled/i);
+
+    await expect(services.imageModels.restore('krea2-turbo')).resolves.toMatchObject({
+      status: 'failed',
+      error: expect.stringMatching(/Krea/i),
+    });
+    expect(objectInfo).toHaveBeenCalledTimes(3);
   });
 
   test('restores image components after a no-config environment installation completes', async () => {

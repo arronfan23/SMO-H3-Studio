@@ -557,9 +557,12 @@ export async function createAppServices(
     modelDirectory: string;
     objectInfo: Record<string, unknown>;
   } | undefined;
-  const cacheImageRuntimeObjectInfo = (
+  let imageRuntimeGeneration = 0;
+  let latestImageRuntimeRequestId = 0;
+  const cacheActivatedImageRuntimeObjectInfo = (
     objectInfo: Record<string, unknown>,
   ): void => {
+    imageRuntimeGeneration += 1;
     activatedImageRuntime = {
       runtimeRoot: activeEnvironmentPaths.runtimeRoot,
       modelDirectory: activeEnvironmentPaths.modelDirectory,
@@ -584,8 +587,19 @@ export async function createAppServices(
       return cached.objectInfo;
     }
 
+    const runtimeRoot = activeEnvironmentPaths.runtimeRoot;
+    const modelDirectory = activeEnvironmentPaths.modelDirectory;
+    const generation = imageRuntimeGeneration;
+    const requestId = ++latestImageRuntimeRequestId;
     const objectInfo = await comfy!.objectInfo();
-    cacheImageRuntimeObjectInfo(objectInfo);
+    if (
+      generation === imageRuntimeGeneration &&
+      requestId === latestImageRuntimeRequestId &&
+      sameRuntimeRoot(runtimeRoot, activeEnvironmentPaths.runtimeRoot) &&
+      sameRuntimeRoot(modelDirectory, activeEnvironmentPaths.modelDirectory)
+    ) {
+      activatedImageRuntime = { runtimeRoot, modelDirectory, objectInfo };
+    }
     return objectInfo;
   };
 
@@ -666,7 +680,7 @@ export async function createAppServices(
       setActiveManager: (manager) => {
         activeComfyProcess = manager;
       },
-      onObjectInfo: cacheImageRuntimeObjectInfo,
+      onObjectInfo: cacheActivatedImageRuntimeObjectInfo,
     });
     const setup = new EnvironmentSetupService({
       store: environmentStore,
