@@ -25,12 +25,18 @@ import {
   createImageGenerationHandler,
   type ImageGenerationHandlerOptions,
 } from '../../src/main/image-generation';
+import type { ImageModelService } from '../../src/main/image-model-service';
 import type { ImageWorkflowGraph } from '../../src/main/image-workflow';
 import { JobCoordinator, type JobEvent } from '../../src/main/jobs';
 import { MediaComponentService } from '../../src/main/media-components';
 import { MediaRegistry } from '../../src/main/media';
 import { Store } from '../../src/main/store';
 import type { MediaComponentState } from '../../src/shared/media-components';
+import {
+  loadImageModelRegistry,
+  type ImageModelId,
+  type ImageModelState,
+} from '../../src/shared/image-models';
 import type {
   ImageGenerationRequest,
   Work,
@@ -134,9 +140,14 @@ class FakeComfyClient {
   async history(promptId: string): Promise<ComfyOutputFile[]> {
     this.histories.push(promptId);
     const graph = this.submissions[this.submissions.length - 1];
-    const prefix = String(graph['461'].inputs.filename_prefix);
+    const outputNodeId = Object.keys(graph).find(
+      (id) => graph[id].class_type === 'SaveImageAdvanced',
+    )!;
+    const prefix = String(graph[outputNodeId].inputs.filename_prefix);
     const workId = prefix.slice(prefix.lastIndexOf('/') + 1);
-    return this.outputFactory?.(workId) ?? [pngOutput(workId)];
+    return this.outputFactory?.(workId) ?? [
+      pngOutput(workId, { nodeId: outputNodeId }),
+    ];
   }
 
   async cancel(promptId?: string): Promise<void> {
@@ -174,6 +185,11 @@ async function createHarness(
     outputDirectory,
   });
   let componentStatus: MediaComponentState['status'] = 'ready';
+  const modelStatuses: Record<ImageModelId, MediaComponentState['status']> = {
+    'qwen-image-2.1': 'ready',
+    'krea2-turbo': 'ready',
+    'anima-turbo': 'ready',
+  };
   const mediaComponents = {
     getState: vi.fn((id: 'speech' | 'image'): MediaComponentState => ({
       id,
@@ -183,6 +199,19 @@ async function createHarness(
       currentFile: null,
       error: null,
       active: componentStatus === 'installing',
+    })),
+  };
+  const imageModels: Pick<ImageModelService, 'list' | 'getState'> = {
+    list: vi.fn(() => loadImageModelRegistry()),
+    getState: vi.fn((modelId: ImageModelId): ImageModelState => ({
+      id: 'image',
+      modelId,
+      status: modelStatuses[modelId],
+      downloadedBytes: 100,
+      totalBytes: 100,
+      currentFile: null,
+      error: null,
+      active: modelStatuses[modelId] === 'installing',
     })),
   };
   const comfy = new FakeComfyClient();
@@ -218,6 +247,7 @@ async function createHarness(
     store,
     comfy,
     mediaComponents,
+    imageModels,
     mediaRegistry,
     jobCoordinator,
     workflowsDirectory,
@@ -248,11 +278,20 @@ async function createHarness(
     events,
     jobCoordinator,
     mediaComponents,
+    imageModels,
     mediaRegistry,
     outputDirectory,
     request,
     setComponentStatus: (status: MediaComponentState['status']) => {
       componentStatus = status;
+      modelStatuses['qwen-image-2.1'] = status;
+    },
+    setModelStatus: (
+      modelId: ImageModelId,
+      status: MediaComponentState['status'],
+    ) => {
+      modelStatuses[modelId] = status;
+      if (modelId === 'qwen-image-2.1') componentStatus = status;
     },
     startImage,
     store,
@@ -271,6 +310,7 @@ function createRestartedImageRetry(
     store: harness.store,
     comfy: harness.comfy,
     mediaComponents: harness.mediaComponents,
+    imageModels: harness.imageModels,
     mediaRegistry,
     jobCoordinator: harness.jobCoordinator,
     workflowsDirectory,
@@ -347,11 +387,42 @@ describe('image generation validation and submission', () => {
     harness.setComponentStatus('missing');
 
     await expect(harness.startImage(harness.request)).rejects.toThrow(
-      /image component.*ready/i,
+      /image (component|model).*ready/i,
     );
 
     expect(harness.store.listWorks()).toEqual([]);
     expect(harness.ensureReady).not.toHaveBeenCalled();
+    expect(harness.comfy.submissions).toEqual([]);
+  });
+
+  test.each(['krea2-turbo', 'anima-turbo'] as const)(
+    'image rejects %s when that model is not ready',
+    async (modelId) => {
+      const harness = await createHarness();
+      harness.setModelStatus(modelId, 'missing');
+
+      await expect(
+        harness.startImage({ ...harness.request, modelId }),
+      ).rejects.toThrow(new RegExp(`${modelId}.*ready`, 'i'));
+
+      expect(harness.imageModels.getState).toHaveBeenCalledWith(modelId);
+      expect(harness.mediaComponents.getState).not.toHaveBeenCalled();
+      expect(harness.store.listWorks()).toEqual([]);
+      expect(harness.comfy.submissions).toEqual([]);
+    },
+  );
+
+  test('image rejects an unknown model before creating a work', async () => {
+    const harness = await createHarness();
+
+    await expect(
+      harness.startImage({
+        ...harness.request,
+        modelId: 'unknown-model',
+      } as unknown as ImageGenerationRequest),
+    ).rejects.toThrow(/unknown image model/i);
+
+    expect(harness.store.listWorks()).toEqual([]);
     expect(harness.comfy.submissions).toEqual([]);
   });
 
@@ -421,12 +492,176 @@ describe('image generation validation and submission', () => {
       promptId: 'image-prompt-1',
       error: null,
     });
-    expect(work.metadata?.request).toEqual(harness.request);
+    expect(work.metadata?.request).toEqual({
+      ...harness.request,
+      modelId: 'qwen-image-2.1',
+    });
+    expect(work.metadata?.modelId).toBe('qwen-image-2.1');
     expect(work.metadata?.workflowVersion).toBe('qwen-image-2-1.json');
     expect(work.completedAt).not.toBeNull();
     expect(Date.parse(work.completedAt!)).toBeGreaterThanOrEqual(
       Date.parse(work.createdAt),
     );
+  });
+
+  test.each([
+    {
+      modelId: 'krea2-turbo',
+      workflowVersion: 'krea2-turbo.json',
+      clipId: '11',
+      clipType: 'krea2',
+      textId: '6',
+      latentId: '5',
+      samplerId: '3',
+      outputId: '14',
+    },
+    {
+      modelId: 'anima-turbo',
+      workflowVersion: 'anima-turbo.json',
+      clipId: '71',
+      clipType: 'stable_diffusion',
+      textId: '77',
+      latentId: '74',
+      samplerId: '76',
+      outputId: '79',
+    },
+  ] as const)(
+    'image routes $modelId through its own frozen workflow',
+    async ({
+      modelId,
+      workflowVersion,
+      clipId,
+      clipType,
+      textId,
+      latentId,
+      samplerId,
+      outputId,
+    }) => {
+      const harness = await createHarness();
+      harness.setModelStatus('qwen-image-2.1', 'missing');
+      const request: ImageGenerationRequest = {
+        ...harness.request,
+        modelId,
+        seed: 42,
+        steps: 8,
+      };
+
+      const result = await harness.startImage(request);
+      const work = await waitForWork(harness.store, result.id, 'done');
+      const graph = harness.comfy.submissions[0];
+
+      expect(graph[clipId].inputs.type).toBe(clipType);
+      expect(graph[textId].inputs.text).toBe(request.prompt);
+      expect(graph[latentId].inputs).toMatchObject({
+        width: request.width,
+        height: request.height,
+      });
+      expect(graph[samplerId].inputs).toMatchObject({ seed: 42, steps: 8 });
+      expect(graph[outputId].inputs).toMatchObject({
+        filename_prefix: `SMO-Image/${result.id}`,
+        format: 'png',
+      });
+      expect(work.outputPath).toBe(
+        join(
+          harness.outputDirectory,
+          'SMO-Image',
+          `${result.id}_00001.png`,
+        ),
+      );
+      expect(work.metadata).toMatchObject({
+        modelId,
+        workflowVersion,
+        request,
+      });
+      expect(harness.mediaComponents.getState).not.toHaveBeenCalled();
+      expect(harness.comfy.uploads).toEqual([]);
+    },
+  );
+
+  test.each(['krea2-turbo', 'anima-turbo'] as const)(
+    'image rejects reference images for text-only %s before uploading',
+    async (modelId) => {
+      const harness = await createHarness();
+      const referencePath = join(harness.directory, 'reference.png');
+      await writeFile(referencePath, 'reference-image-bytes');
+      await harness.mediaRegistry.authorizeSelectedImage(referencePath);
+
+      await expect(
+        harness.startImage({
+          ...harness.request,
+          modelId,
+          referenceImagePaths: [referencePath],
+        }),
+      ).rejects.toThrow(/text-to-image|reference images.*not supported/i);
+
+      expect(harness.store.listWorks()).toEqual([]);
+      expect(harness.comfy.uploads).toEqual([]);
+      expect(harness.comfy.submissions).toEqual([]);
+    },
+  );
+
+  test.each(['krea2-turbo', 'anima-turbo'] as const)(
+    'image rejects a retry workflow from another model for %s',
+    async (modelId) => {
+      const harness = await createHarness();
+
+      await expect(
+        harness.startImage(
+          { ...harness.request, modelId },
+          { workflowPath: 'qwen-image-2-1.json' },
+        ),
+      ).rejects.toThrow(/workflow.*model|frozen workflow/i);
+
+      expect(harness.store.listWorks()).toEqual([]);
+      expect(harness.comfy.submissions).toEqual([]);
+    },
+  );
+
+  test('image accepts an identical external retry graph without allowing different content', async () => {
+    const harness = await createHarness();
+    const retryPath = join(harness.directory, 'stored-anima-workflow.json');
+    const frozen = await readFile(
+      join(workflowsDirectory, 'anima-turbo.json'),
+      'utf8',
+    );
+    await writeFile(retryPath, frozen);
+
+    const result = await harness.startImage(
+      { ...harness.request, modelId: 'anima-turbo', steps: 8 },
+      { workflowPath: retryPath },
+    );
+    const work = await waitForWork(harness.store, result.id, 'done');
+
+    expect(work.metadata).toMatchObject({
+      modelId: 'anima-turbo',
+      workflowVersion: retryPath,
+    });
+    expect(harness.comfy.submissions[0]['77'].inputs.text).toBe(
+      harness.request.prompt,
+    );
+  });
+
+  test('image preserves the legacy custom Qwen retry workflow path', async () => {
+    const harness = await createHarness();
+    const customPath = join(harness.directory, 'custom-qwen.json');
+    const custom = JSON.parse(
+      await readFile(join(workflowsDirectory, 'qwen-image-2-1.json'), 'utf8'),
+    ) as ImageWorkflowGraph;
+    custom['451'].inputs.unet_name = 'legacy-custom-qwen.safetensors';
+    await writeFile(customPath, JSON.stringify(custom));
+
+    const result = await harness.startImage(harness.request, {
+      workflowPath: customPath,
+    });
+    const work = await waitForWork(harness.store, result.id, 'done');
+
+    expect(harness.comfy.submissions[0]['451'].inputs.unet_name).toBe(
+      'legacy-custom-qwen.safetensors',
+    );
+    expect(work.metadata).toMatchObject({
+      modelId: 'qwen-image-2.1',
+      workflowVersion: customPath,
+    });
   });
 
   test('image stages and submits one authorized reference in order', async () => {
@@ -485,6 +720,7 @@ describe('image generation validation and submission', () => {
     );
     expect(work.metadata?.request).toEqual({
       ...harness.request,
+      modelId: 'qwen-image-2.1',
       referenceImagePaths: [referencePath],
     });
   });
@@ -859,7 +1095,8 @@ describe('image progress, completion, and cancellation', () => {
     );
     expect(newFrameWrites.length).toBeLessThanOrEqual(2);
     expect(work.metadata).toMatchObject({
-      request: harness.request,
+      request: { ...harness.request, modelId: 'qwen-image-2.1' },
+      modelId: 'qwen-image-2.1',
       workflowVersion: 'qwen-image-2-1.json',
       retryOf: 'previous-image',
       progress: { value: 10, max: 30 },
@@ -1055,17 +1292,98 @@ describe('image retry and single-job coordination', () => {
     ]);
     expect(authorize.mock.calls.map(([path]) => path)).toEqual(referencePaths);
     expect(completed.metadata).toMatchObject({
-      request,
+      request: { ...request, modelId: 'qwen-image-2.1' },
+      modelId: 'qwen-image-2.1',
       workflowVersion: 'qwen-image-2-1.json',
       retryOf: original.id,
     });
     expect(restarted.startImage).toHaveBeenLastCalledWith(
-      { ...request, retryOf: original.id },
+      { ...request, modelId: 'qwen-image-2.1', retryOf: original.id },
       { workflowPath: 'qwen-image-2-1.json' },
     );
     expect(harness.store.getWork(original.id)).toEqual(originalSnapshot);
     expect(await readFile(workflowPath, 'utf8')).toBe(frozenSource);
     expect(await readdir(join(harness.directory, 'uploads'))).toEqual([]);
+  });
+
+  test.each([
+    {
+      modelId: 'krea2-turbo',
+      workflowVersion: 'krea2-turbo.json',
+      outputId: '14',
+      textId: '6',
+    },
+    {
+      modelId: 'anima-turbo',
+      workflowVersion: 'anima-turbo.json',
+      outputId: '79',
+      textId: '77',
+    },
+  ] as const)(
+    'image retry keeps $modelId and its stored workflowVersion',
+    async ({ modelId, workflowVersion, outputId, textId }) => {
+      const harness = await createHarness();
+      const request: ImageGenerationRequest = {
+        ...harness.request,
+        modelId,
+        steps: 8,
+      };
+      harness.comfy.completionError = new Error('retryable model failure');
+
+      const original = await harness.startImage(request);
+      await waitForWork(harness.store, original.id, 'failed');
+      harness.comfy.completionError = undefined;
+      const restarted = createRestartedImageRetry(harness);
+
+      const retried = await restarted.retryWork(original.id);
+      const completed = await waitForWork(harness.store, retried.id, 'done');
+
+      expect(harness.comfy.submissions).toHaveLength(2);
+      for (const graph of harness.comfy.submissions) {
+        expect(graph[textId].inputs.text).toBe(request.prompt);
+        expect(graph[outputId].inputs.filename_prefix).toMatch(/^SMO-Image\//);
+      }
+      expect(completed.metadata).toMatchObject({
+        modelId,
+        workflowVersion,
+        request,
+        retryOf: original.id,
+      });
+      expect(restarted.startImage).toHaveBeenLastCalledWith(
+        { ...request, retryOf: original.id },
+        { workflowPath: workflowVersion },
+      );
+    },
+  );
+
+  test('image retries legacy metadata without modelId as Qwen', async () => {
+    const harness = await createHarness();
+    const legacyRequest = { ...harness.request };
+    const original = harness.store.addWork({
+      id: 'legacy-image-work',
+      avatarId: null,
+      mode: 'image',
+      outputPath: null,
+      status: 'failed',
+      metadata: {
+        request: legacyRequest,
+        workflowVersion: 'qwen-image-2-1.json',
+      },
+    });
+    const restarted = createRestartedImageRetry(harness);
+
+    const retried = await restarted.retryWork(original.id);
+    const completed = await waitForWork(harness.store, retried.id, 'done');
+
+    expect(harness.comfy.submissions[0]['452'].inputs.prompt).toBe(
+      legacyRequest.prompt,
+    );
+    expect(completed.metadata).toMatchObject({
+      modelId: 'qwen-image-2.1',
+      workflowVersion: 'qwen-image-2-1.json',
+      request: { ...legacyRequest, modelId: 'qwen-image-2.1' },
+      retryOf: original.id,
+    });
   });
 
   test('image rechecks single-job coordination after asynchronous authorization', async () => {
@@ -1179,12 +1497,13 @@ describe('image retry and single-job coordination', () => {
 
     expect(retried.id).not.toBe(original.id);
     expect(completed.metadata).toMatchObject({
-      request: harness.request,
+      request: { ...harness.request, modelId: 'qwen-image-2.1' },
+      modelId: 'qwen-image-2.1',
       workflowVersion: 'qwen-image-2-1.json',
       retryOf: original.id,
     });
     expect(startImage).toHaveBeenLastCalledWith(
-      { ...harness.request, retryOf: original.id },
+      { ...harness.request, modelId: 'qwen-image-2.1', retryOf: original.id },
       { workflowPath: 'qwen-image-2-1.json' },
     );
     expect(authorizeFile).not.toHaveBeenCalled();
@@ -1314,7 +1633,11 @@ describe('image AppServices assembly', () => {
     });
     expect(submitted!['452'].inputs).not.toHaveProperty('images');
     expect(submitted!['458'].inputs.latent_image).toEqual(['452', 2]);
-    expect(work.metadata?.request).toEqual(request);
+    expect(work.metadata?.request).toEqual({
+      ...request,
+      modelId: 'qwen-image-2.1',
+    });
+    expect(work.metadata?.modelId).toBe('qwen-image-2.1');
     expect(apply).not.toHaveBeenCalled();
   });
 });

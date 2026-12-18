@@ -7,13 +7,15 @@ export interface ImageWorkflowNode {
 
 export type ImageWorkflowGraph = Record<string, ImageWorkflowNode>;
 
-export interface QwenImagePatchOptions {
+export interface ImagePatchOptions {
   prompt: string;
   width: number;
   height: number;
   seed: number;
   steps: number;
 }
+
+export type QwenImagePatchOptions = ImagePatchOptions;
 
 export interface QwenImageNodeIds {
   unet: string;
@@ -27,7 +29,7 @@ export interface QwenImageNodeIds {
   cache: string;
 }
 
-function findUniqueNodeId(graph: ImageWorkflowGraph, classType: string): string {
+export function findUniqueNodeId(graph: ImageWorkflowGraph, classType: string): string {
   const matches = Object.entries(graph).filter(([, node]) => node.class_type === classType);
   if (matches.length !== 1) {
     throw new Error(`Expected exactly one ${classType} node, found ${matches.length}`);
@@ -41,7 +43,7 @@ function validateDimension(name: 'width' | 'height', value: number): void {
   }
 }
 
-function validateOptions(options: QwenImagePatchOptions): void {
+export function validateImagePatchOptions(options: ImagePatchOptions): void {
   validateDimension('width', options.width);
   validateDimension('height', options.height);
   if (!Number.isInteger(options.steps) || options.steps < 1 || options.steps > 100) {
@@ -52,11 +54,30 @@ function validateOptions(options: QwenImagePatchOptions): void {
   }
 }
 
+export function assertImageWorkflowLink(
+  graph: ImageWorkflowGraph,
+  nodeId: string,
+  input: string,
+  expected: readonly [string, number],
+): void {
+  const actual = graph[nodeId]?.inputs[input];
+  if (
+    !Array.isArray(actual) ||
+    actual.length !== 2 ||
+    actual[0] !== expected[0] ||
+    actual[1] !== expected[1]
+  ) {
+    throw new Error(
+      `Invalid workflow link: ${nodeId}.inputs.${input} must connect to ${expected[0]}:${expected[1]}`,
+    );
+  }
+}
+
 export function patchQwenImageWorkflow(
   source: ImageWorkflowGraph,
   options: QwenImagePatchOptions,
 ): { graph: ImageWorkflowGraph; nodeIds: QwenImageNodeIds } {
-  validateOptions(options);
+  validateImagePatchOptions(options);
 
   const nodeIds: QwenImageNodeIds = {
     unet: findUniqueNodeId(source, 'UNETLoader'),

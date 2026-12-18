@@ -324,6 +324,7 @@ const imageDimensionSchema = z
 const imageGenerationRequestSchema = z
   .object({
     mode: z.literal('image'),
+    modelId: z.enum(IMAGE_MODEL_IDS).optional(),
     prompt: nonEmptyString,
     width: imageDimensionSchema,
     height: imageDimensionSchema,

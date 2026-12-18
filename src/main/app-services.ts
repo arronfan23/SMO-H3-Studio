@@ -854,6 +854,7 @@ export async function createAppServices(
       store,
       comfy,
       mediaComponents,
+      imageModels,
       mediaRegistry,
       jobCoordinator,
       workflowsDirectory: defaultWorkflowsDirectory(),

@@ -699,6 +699,18 @@ describe('IPC input schema', () => {
     expect(createIpcSchema().parse(request)).toEqual(request);
   });
 
+  test.each(['qwen-image-2.1', 'krea2-turbo', 'anima-turbo'] as const)(
+    'image accepts registered modelId %s',
+    (modelId) => {
+      const request = {
+        channel: 'jobs:start',
+        payload: { ...imageGenerationRequest, modelId },
+      };
+
+      expect(createIpcSchema().parse(request)).toEqual(request);
+    },
+  );
+
   test('image defaults omitted reference image paths to an empty array', () => {
     const { referenceImagePaths: _referenceImagePaths, ...payload } =
       imageGenerationRequest;
@@ -750,6 +762,10 @@ describe('IPC input schema', () => {
     { seed: -1 },
     { steps: 0 },
     { steps: 101 },
+    { modelId: 'unknown-model' },
+    { workflowPath: 'G:\\workflows\\other.json' },
+    { url: 'https://example.test/workflow.json' },
+    { path: 'G:\\workflows\\other.json' },
     { avatarId: 'avatar-must-not-be-accepted' },
     { unknown: true },
   ])('image rejects invalid or undeclared request fields: %j', (override) => {
@@ -1352,11 +1368,15 @@ describe('main-process IPC handlers', () => {
   test('forwards an image generation request through jobs:start', async () => {
     const startGeneration = vi.fn(async () => ({ id: 'image-job' }));
     const harness = await createHarness({ startGeneration });
+    const request: ImageGenerationRequest = {
+      ...imageGenerationRequest,
+      modelId: 'anima-turbo',
+    };
 
     await expect(
-      harness.invoke('jobs:start', imageGenerationRequest),
+      harness.invoke('jobs:start', request),
     ).resolves.toEqual({ id: 'image-job' });
-    expect(startGeneration).toHaveBeenCalledWith(imageGenerationRequest);
+    expect(startGeneration).toHaveBeenCalledWith(request);
   });
 
   test('dispatches speech capabilities and component state, restore, install, and cancel', async () => {

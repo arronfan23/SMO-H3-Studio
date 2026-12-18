@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { copyFile, mkdir, readFile, rm } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { patchAnimaWorkflow } from './anima-workflow';
 import type {
   ComfyClient,
   ComfyExecutionUpdate,
@@ -16,7 +18,13 @@ import {
 import type { JobCoordinator } from './jobs';
 import type { MediaRegistry } from './media';
 import type { MediaComponentService } from './media-components';
+import type { ImageModelService } from './image-model-service';
+import { patchKrea2Workflow } from './krea2-workflow';
 import type { Store } from './store';
+import {
+  IMAGE_MODEL_IDS,
+  type ImageModelId,
+} from '../shared/image-models';
 import type {
   GenerationStartResult,
   ImageGenerationRequest,
@@ -26,7 +34,12 @@ import type {
   WorkStage,
 } from '../shared/types';
 
-const IMAGE_WORKFLOW_FILENAME = 'qwen-image-2-1.json';
+const DEFAULT_IMAGE_MODEL_ID = 'qwen-image-2.1' satisfies ImageModelId;
+const IMAGE_WORKFLOW_FILENAMES: Record<ImageModelId, string> = {
+  'qwen-image-2.1': 'qwen-image-2-1.json',
+  'krea2-turbo': 'krea2-turbo.json',
+  'anima-turbo': 'anima-turbo.json',
+};
 const PROGRESS_FLUSH_INTERVAL_MS = 200;
 
 export interface ImageGenerationHandlerOptions {
@@ -35,7 +48,8 @@ export interface ImageGenerationHandlerOptions {
     ComfyClient,
     'uploadFile' | 'submit' | 'waitForCompletion' | 'history' | 'cancel'
   >;
-  mediaComponents: Pick<MediaComponentService, 'getState'>;
+  mediaComponents?: Pick<MediaComponentService, 'getState'>;
+  imageModels?: Pick<ImageModelService, 'list' | 'getState'>;
   mediaRegistry: Pick<MediaRegistry, 'isSelectedImage'>;
   jobCoordinator: Pick<JobCoordinator, 'activeCount' | 'enqueue'>;
   workflowsDirectory: string;
@@ -77,6 +91,12 @@ export function validateImageGenerationRequest(
 ): void {
   if (request?.mode !== 'image') {
     throw new Error('Invalid image generation mode');
+  }
+  if (
+    request.modelId !== undefined &&
+    !IMAGE_MODEL_IDS.some((modelId) => modelId === request.modelId)
+  ) {
+    throw new Error(`Unknown image model: ${String(request.modelId)}`);
   }
   if (!nonEmptyString(request.prompt)) {
     throw new Error('Image prompt must not be empty');
@@ -125,6 +145,7 @@ function sanitizeRequest(
 ): ImageGenerationRequest {
   const request: ImageGenerationRequest = {
     mode: 'image',
+    modelId: input.modelId ?? DEFAULT_IMAGE_MODEL_ID,
     prompt: input.prompt,
     width: input.width,
     height: input.height,
@@ -308,6 +329,7 @@ export function createImageGenerationHandler(
   options: ImageGenerationHandlerOptions,
 ): ImageGenerationHandler {
   const { store, comfy, mediaComponents, mediaRegistry, jobCoordinator } = options;
+  const { imageModels } = options;
   const createId = options.idGenerator ?? randomUUID;
   const copy = options.copyFile ?? copyFile;
   const remove = options.removeFile ?? rm;
@@ -315,20 +337,49 @@ export function createImageGenerationHandler(
   const progressErrorReporter =
     options.progressErrorReporter ?? reportProgressError;
 
-  const requireReadyComponent = (): void => {
-    if (mediaComponents.getState('image').status !== 'ready') {
-      throw new Error('Image component must be installed and ready');
+  const requireReadyModel = (modelId: ImageModelId): void => {
+    if (imageModels) {
+      if (imageModels.getState(modelId).status !== 'ready') {
+        throw new Error(`Image model ${modelId} must be installed and ready`);
+      }
+      return;
     }
+    if (modelId === DEFAULT_IMAGE_MODEL_ID && mediaComponents) {
+      if (mediaComponents.getState('image').status !== 'ready') {
+        throw new Error('Image component must be installed and ready');
+      }
+      return;
+    }
+    throw new Error(`Image model ${modelId} must be installed and ready`);
+  };
+
+  const registeredWorkflowFilename = (modelId: ImageModelId): string => {
+    const definition = imageModels?.list().find((model) => model.id === modelId);
+    if (definition) return definition.workflowFile;
+    if (!imageModels && modelId === DEFAULT_IMAGE_MODEL_ID && mediaComponents) {
+      return IMAGE_WORKFLOW_FILENAMES[modelId];
+    }
+    throw new Error(`Image model ${modelId} is not registered`);
   };
 
   return async (input, executionOptions = {}) => {
     validateImageGenerationRequest(input);
-    requireReadyComponent();
+    const request = sanitizeRequest(input);
+    const modelId = request.modelId!;
+    if (
+      modelId !== DEFAULT_IMAGE_MODEL_ID &&
+      (request.referenceImagePaths?.length ?? 0) > 0
+    ) {
+      throw new Error(
+        `Reference images are not supported for text-to-image model ${modelId}`,
+      );
+    }
+    const workflowFilename = registeredWorkflowFilename(modelId);
+    requireReadyModel(modelId);
     if (jobCoordinator.activeCount > 0) {
       throw new Error('Another generation is already running');
     }
 
-    const request = sanitizeRequest(input);
     const originalRetryOf = input.retryOf;
     const workId = createId();
     const outputTarget = imageOutputTarget(
@@ -337,7 +388,7 @@ export function createImageGenerationHandler(
     );
     const defaultWorkflowPath = resolve(
       options.workflowsDirectory,
-      IMAGE_WORKFLOW_FILENAME,
+      workflowFilename,
     );
     const requestedWorkflowPath =
       executionOptions.workflowPath ?? defaultWorkflowPath;
@@ -348,7 +399,7 @@ export function createImageGenerationHandler(
     const workflowVersion =
       executionOptions.workflowPath !== undefined
         ? executionOptions.workflowPath
-        : IMAGE_WORKFLOW_FILENAME;
+        : workflowFilename;
 
     for (const referencePath of request.referenceImagePaths ?? []) {
       if (!(await mediaRegistry.isSelectedImage(referencePath))) {
@@ -357,12 +408,32 @@ export function createImageGenerationHandler(
         );
       }
     }
-    requireReadyComponent();
+    requireReadyModel(modelId);
     if (jobCoordinator.activeCount > 0) {
       throw new Error('Another generation is already running');
     }
 
+    let frozenRetryWorkflow: ImageWorkflowGraph | undefined;
+    if (
+      modelId !== DEFAULT_IMAGE_MODEL_ID &&
+      executionOptions.workflowPath !== undefined
+    ) {
+      const [requestedSource, registeredSource] = await Promise.all([
+        readFile(workflowPath, 'utf8'),
+        readFile(defaultWorkflowPath, 'utf8'),
+      ]);
+      const requestedGraph = JSON.parse(requestedSource) as ImageWorkflowGraph;
+      const registeredGraph = JSON.parse(registeredSource) as ImageWorkflowGraph;
+      if (!isDeepStrictEqual(requestedGraph, registeredGraph)) {
+        throw new Error(
+          `Retry workflow must match the frozen workflow for image model ${modelId}`,
+        );
+      }
+      frozenRetryWorkflow = registeredGraph;
+    }
+
     const baseMetadata: WorkMetadata = {
+      modelId,
       request,
       workflowVersion,
       ...(originalRetryOf === undefined ? {} : { retryOf: originalRetryOf }),
@@ -520,7 +591,7 @@ export function createImageGenerationHandler(
         throwIfCancelled();
         await options.ensureReady?.();
         throwIfCancelled();
-        const frozen = JSON.parse(
+        const frozen = frozenRetryWorkflow ?? JSON.parse(
           await readFile(workflowPath, 'utf8'),
         ) as ImageWorkflowGraph;
         throwIfCancelled();
@@ -555,9 +626,13 @@ export function createImageGenerationHandler(
           }
         }
         throwIfCancelled();
-        const { graph, nodeIds } = uploadedNames.length === 0
-          ? patchQwenImageWorkflow(frozen, request)
-          : patchQwenReferenceImageWorkflow(frozen, request, uploadedNames);
+        const { graph, nodeIds } = modelId === DEFAULT_IMAGE_MODEL_ID
+          ? uploadedNames.length === 0
+            ? patchQwenImageWorkflow(frozen, request)
+            : patchQwenReferenceImageWorkflow(frozen, request, uploadedNames)
+          : modelId === 'krea2-turbo'
+            ? patchKrea2Workflow(frozen, request)
+            : patchAnimaWorkflow(frozen, request);
         graph[nodeIds.output].inputs.filename_prefix = `SMO-Image/${workId}`;
         graph[nodeIds.output].inputs.format = 'png';
         throwIfCancelled();

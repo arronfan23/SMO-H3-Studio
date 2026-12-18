@@ -1,3 +1,5 @@
+import type { ImageModelId } from './image-models';
+
 export type VideoMode = 'text' | 'audio';
 export type WorkMode = VideoMode | 'speech' | 'image';
 export type AudioOutputFormat = 'wav' | 'mp3' | 'flac' | 'm4a';
@@ -37,6 +39,7 @@ export interface SpeechGenerationRequest {
 
 export interface ImageGenerationRequest {
   mode: 'image';
+  modelId?: ImageModelId;
   prompt: string;
   width: number;
   height: number;
@@ -177,6 +180,8 @@ export interface LongAudioWorkMetadata {
 
 export interface WorkMetadata {
   [key: string]: unknown;
+  /** Actual image model used for generation; absent on legacy works. */
+  modelId?: ImageModelId;
   /** Sanitized request snapshot kept for retry; written when the work is queued. */
   request?: GenerationRequest;
   /** Workflow identifier (frozen filename or explicit path) used for retry. */
