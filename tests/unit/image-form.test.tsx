@@ -6,6 +6,11 @@ import { StudioPage } from '../../src/renderer/StudioPage';
 import { DEFAULT_MODEL_DIRECTORY } from '../../src/shared/generation-options';
 import type { SmoApi } from '../../src/shared/ipc';
 import type { MediaComponentId, MediaComponentState } from '../../src/shared/media-components';
+import {
+  loadImageModelRegistry,
+  type ImageModelId,
+  type ImageModelState,
+} from '../../src/shared/image-models';
 import type { Avatar } from '../../src/shared/types';
 
 const avatar: Avatar = {
@@ -41,9 +46,31 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+const imageModelDefinitions = loadImageModelRegistry();
+
+function imageModelState(
+  modelId: ImageModelId = 'qwen-image-2.1',
+  overrides: Partial<ImageModelState> = {},
+): ImageModelState {
+  const definition = imageModelDefinitions.find((model) => model.id === modelId)!;
+  return {
+    ...componentState('image'),
+    modelId,
+    downloadedBytes: definition.totalBytes,
+    totalBytes: definition.totalBytes,
+    ...overrides,
+  };
+}
+
 const smo = {
   speech: { getCapabilities: vi.fn() },
   components: { getState: vi.fn(), restore: vi.fn(), install: vi.fn(), cancel: vi.fn() },
+  imageModels: {
+    list: vi.fn(),
+    getState: vi.fn(),
+    install: vi.fn(),
+    cancel: vi.fn(),
+  },
   jobs: { start: vi.fn(), getState: vi.fn(), cancel: vi.fn() },
   files: {
     selectAudio: vi.fn(),
@@ -68,7 +95,9 @@ async function renderImage(selectedAvatar: Avatar | null = null) {
   );
   fireEvent.click(screen.getByRole('tab', { name: '图像' }));
   const panel = screen.getByRole('tabpanel', { name: '图像' });
-  await waitFor(() => expect(smo.components.getState).toHaveBeenCalledWith('image'));
+  await waitFor(() =>
+    expect(smo.imageModels.getState).toHaveBeenCalledWith('qwen-image-2.1'),
+  );
   return { panel: within(panel), onCreateAvatar, view };
 }
 
@@ -115,6 +144,14 @@ beforeEach(() => {
     componentState(id),
   );
   smo.components.cancel.mockResolvedValue(undefined);
+  smo.imageModels.list.mockResolvedValue(imageModelDefinitions);
+  smo.imageModels.getState.mockImplementation(async (modelId: ImageModelId) =>
+    imageModelState(modelId),
+  );
+  smo.imageModels.install.mockImplementation(async (modelId: ImageModelId) =>
+    imageModelState(modelId),
+  );
+  smo.imageModels.cancel.mockResolvedValue(undefined);
   smo.jobs.start.mockResolvedValue({ id: 'image-job-1' });
   smo.jobs.getState.mockResolvedValue({ activeId: null });
   smo.jobs.cancel.mockResolvedValue(undefined);
@@ -305,6 +342,7 @@ describe('图像工作区', () => {
 
     await waitFor(() => expect(smo.jobs.start).toHaveBeenCalledWith({
       mode: 'image',
+      modelId: 'qwen-image-2.1',
       prompt: '根据首图延伸画面',
       width: 1376,
       height: 768,
@@ -678,11 +716,11 @@ describe('图像工作区', () => {
     expect(smo.jobs.start).toHaveBeenCalledTimes(1);
   });
 
-  test('图像组件慢响应轮询串行调度并最终更新进度，卸载后不再读取', async () => {
+  test('图像模型慢响应轮询串行调度并最终更新进度，卸载后不再读取', async () => {
     vi.useFakeTimers();
-    const slowPoll = deferred<MediaComponentState>();
-    smo.components.getState
-      .mockResolvedValueOnce(componentState('image', {
+    const slowPoll = deferred<ImageModelState>();
+    smo.imageModels.getState
+      .mockResolvedValueOnce(imageModelState('qwen-image-2.1', {
         status: 'installing',
         downloadedBytes: 256,
         totalBytes: 1024,
@@ -690,7 +728,7 @@ describe('图像工作区', () => {
         active: true,
       }))
       .mockReturnValueOnce(slowPoll.promise)
-      .mockResolvedValue(componentState('image', {
+      .mockResolvedValue(imageModelState('qwen-image-2.1', {
         status: 'installing',
         downloadedBytes: 768,
         totalBytes: 1024,
@@ -702,15 +740,15 @@ describe('图像工作区', () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(smo.components.getState).toHaveBeenCalledTimes(2);
+    expect(smo.imageModels.getState).toHaveBeenCalledTimes(2);
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2_000);
     });
-    expect(smo.components.getState).toHaveBeenCalledTimes(2);
+    expect(smo.imageModels.getState).toHaveBeenCalledTimes(2);
 
     await act(async () => {
-      slowPoll.resolve(componentState('image', {
+      slowPoll.resolve(imageModelState('qwen-image-2.1', {
         status: 'installing',
         downloadedBytes: 512,
         totalBytes: 1024,
@@ -719,90 +757,89 @@ describe('图像工作区', () => {
       }));
       await slowPoll.promise;
     });
-    expect(screen.getByRole('progressbar', { name: '图像组件安装进度' }))
+    expect(screen.getByRole('progressbar', { name: '模型下载进度' }))
       .toHaveAttribute('value', '512');
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(249);
     });
-    expect(smo.components.getState).toHaveBeenCalledTimes(2);
+    expect(smo.imageModels.getState).toHaveBeenCalledTimes(2);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1);
     });
-    expect(smo.components.getState).toHaveBeenCalledTimes(3);
-    expect(screen.getByRole('progressbar', { name: '图像组件安装进度' }))
+    expect(smo.imageModels.getState).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole('progressbar', { name: '模型下载进度' }))
       .toHaveAttribute('value', '768');
 
     view.unmount();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1_000);
     });
-    expect(smo.components.getState).toHaveBeenCalledTimes(3);
+    expect(smo.imageModels.getState).toHaveBeenCalledTimes(3);
   });
 
   test('图像 active=false 或 pageActive=false 时不读取组件，激活后才读取', async () => {
     const view = render(<ImageForm active={false} pageActive={false} />);
-    expect(smo.components.getState).not.toHaveBeenCalled();
+    expect(smo.imageModels.getState).not.toHaveBeenCalled();
+    expect(smo.imageModels.list).not.toHaveBeenCalled();
 
     view.rerender(<ImageForm active pageActive={false} />);
-    expect(smo.components.getState).not.toHaveBeenCalled();
+    expect(smo.imageModels.getState).not.toHaveBeenCalled();
+    expect(smo.imageModels.list).not.toHaveBeenCalled();
     view.rerender(<ImageForm active={false} pageActive />);
-    expect(smo.components.getState).not.toHaveBeenCalled();
+    expect(smo.imageModels.getState).not.toHaveBeenCalled();
+    expect(smo.imageModels.list).not.toHaveBeenCalled();
 
     view.rerender(<ImageForm active pageActive />);
-    await waitFor(() => expect(smo.components.getState).toHaveBeenCalledWith('image'));
-    expect(smo.components.getState).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(smo.imageModels.getState).toHaveBeenCalledWith('qwen-image-2.1'),
+    );
+    expect(smo.imageModels.getState).toHaveBeenCalledTimes(1);
+    expect(smo.imageModels.list).toHaveBeenCalledTimes(1);
   });
 
   test('图像隐藏时禁止安装并停止轮询，过期结果在恢复后不会覆盖最新状态', async () => {
-    const installGate = deferred<MediaComponentState>();
-    let imageState = componentState('image', {
+    const installGate = deferred<ImageModelState>();
+    let imageState = imageModelState('qwen-image-2.1', {
       status: 'missing',
       downloadedBytes: 0,
     });
     let installStarted = false;
-    smo.components.getState.mockImplementation(async (id: MediaComponentId) =>
-      id === 'image' ? imageState : componentState(id),
-    );
-    smo.components.install.mockImplementation((id: MediaComponentId) => {
-      if (id === 'image') {
-        installStarted = true;
-        return installGate.promise;
-      }
-      return Promise.resolve(componentState(id));
+    smo.imageModels.getState.mockImplementation(async () => imageState);
+    smo.imageModels.install.mockImplementation(() => {
+      installStarted = true;
+      return installGate.promise;
     });
     const view = render(<ImageForm active pageActive />);
-    const installButton = await screen.findByRole('button', { name: '安装图像组件' });
+    const installButton = await screen.findByRole('button', { name: '下载并安装' });
 
     view.rerender(<ImageForm active={false} pageActive />);
     fireEvent.click(installButton);
-    expect(smo.components.install).not.toHaveBeenCalled();
+    expect(smo.imageModels.install).not.toHaveBeenCalled();
 
     view.rerender(<ImageForm active pageActive />);
-    fireEvent.click(await screen.findByRole('button', { name: '安装图像组件' }));
+    fireEvent.click(await screen.findByRole('button', { name: '下载并安装' }));
     await waitFor(() => expect(installStarted).toBe(true));
     await waitFor(() =>
-      expect(smo.components.getState.mock.calls.filter(([id]) => id === 'image').length)
-        .toBeGreaterThanOrEqual(3),
+      expect(smo.imageModels.getState.mock.calls.length).toBeGreaterThanOrEqual(3),
     );
 
     view.rerender(<ImageForm active={false} pageActive />);
-    const readsAtHide = smo.components.getState.mock.calls.filter(([id]) => id === 'image').length;
+    const readsAtHide = smo.imageModels.getState.mock.calls.length;
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 350));
     });
-    expect(smo.components.getState.mock.calls.filter(([id]) => id === 'image').length)
-      .toBe(readsAtHide);
+    expect(smo.imageModels.getState.mock.calls.length).toBe(readsAtHide);
 
-    imageState = componentState('image');
+    imageState = imageModelState();
     await act(async () => {
       installGate.resolve(imageState);
       await installGate.promise;
     });
-    expect(screen.queryByText('图像组件已就绪')).not.toBeInTheDocument();
+    expect(screen.queryByText('Qwen Image 2.1 已就绪')).not.toBeInTheDocument();
 
     view.rerender(<ImageForm active pageActive />);
-    expect(await screen.findByText('图像组件已就绪')).toBeInTheDocument();
+    expect(await screen.findByText('Qwen Image 2.1 已就绪')).toBeInTheDocument();
   });
 
   test('图像无需数字模特，提供实际像素和默认参数且不含视频专属控件', async () => {
@@ -888,6 +925,7 @@ describe('图像工作区', () => {
     await waitFor(() =>
       expect(smo.jobs.start).toHaveBeenCalledWith({
         mode: 'image',
+        modelId: 'qwen-image-2.1',
         prompt: '清晨山谷中的红色木屋',
         width: 1376,
         height: 768,
@@ -900,13 +938,13 @@ describe('图像工作区', () => {
     await waitFor(() => expect(panel.getByRole('button', { name: '生成图像' })).toBeDisabled());
   });
 
-  test('图像组件未 ready 只禁用图像，不影响语音和视频生成入口', async () => {
-    smo.components.getState.mockImplementation(async (id: MediaComponentId) =>
-      componentState(id, id === 'image' ? { status: 'missing', downloadedBytes: 0 } : {}),
+  test('图像模型未 ready 只禁用图像，不影响语音和视频生成入口', async () => {
+    smo.imageModels.getState.mockImplementation(async (modelId: ImageModelId) =>
+      imageModelState(modelId, { status: 'missing', downloadedBytes: 0 }),
     );
     const { panel } = await renderImage(avatar);
 
-    expect(await panel.findByRole('button', { name: '安装图像组件' })).toBeEnabled();
+    expect(await panel.findByRole('button', { name: '下载并安装' })).toBeEnabled();
     expect(panel.getByRole('button', { name: '生成图像' })).toBeDisabled();
 
     fireEvent.click(screen.getByRole('tab', { name: '语音' }));
@@ -920,76 +958,71 @@ describe('图像工作区', () => {
     expect(screen.getByRole('button', { name: '生成视频' })).toBeEnabled();
   });
 
-  test('图像组件检查时轮询、隐藏安装入口并禁用生成', async () => {
-    smo.components.getState.mockImplementation(async (id: MediaComponentId) =>
-      componentState(id, id === 'image'
-        ? { status: 'checking', downloadedBytes: 0, active: false }
-        : {}),
+  test('图像模型检查时轮询、隐藏安装入口并禁用生成', async () => {
+    smo.imageModels.getState.mockImplementation(async (modelId: ImageModelId) =>
+      imageModelState(modelId, {
+        status: 'checking',
+        downloadedBytes: 0,
+        active: false,
+      }),
     );
     const { panel } = await renderImage();
 
-    expect(await panel.findByText('正在检查图像组件…')).toBeInTheDocument();
-    expect(panel.getByText('正在核对本地文件，无需重复下载')).toBeInTheDocument();
-    expect(panel.queryByRole('button', { name: '安装图像组件' })).not.toBeInTheDocument();
+    expect(await panel.findByText('正在检查模型文件…')).toBeInTheDocument();
+    expect(panel.getByText('正在核对本地文件，无需重复下载。')).toBeInTheDocument();
+    expect(panel.queryByRole('button', { name: '下载并安装' })).not.toBeInTheDocument();
     expect(panel.getByRole('button', { name: '生成图像' })).toBeDisabled();
     await waitFor(() =>
-      expect(smo.components.getState.mock.calls.filter(([id]) => id === 'image').length)
-        .toBeGreaterThanOrEqual(2),
+      expect(smo.imageModels.getState.mock.calls.length).toBeGreaterThanOrEqual(2),
     );
   });
 
-  test('图像组件失败后通过 restore 显式重试检查', async () => {
-    smo.components.getState.mockImplementation(async (id: MediaComponentId) =>
-      componentState(id, id === 'image'
-        ? { status: 'failed', error: 'Qwen 节点缺失', downloadedBytes: 0 }
-        : {}),
-    );
+  test('图像模型状态读取失败后通过重试检查重新读取', async () => {
+    smo.imageModels.getState
+      .mockRejectedValueOnce(new Error('Qwen 状态读取失败'))
+      .mockResolvedValue(imageModelState());
     const { panel } = await renderImage();
 
-    expect(await panel.findByText('图像组件检查或安装失败')).toBeInTheDocument();
-    expect(await panel.findByRole('alert')).toHaveTextContent('Qwen 节点缺失');
+    expect(await panel.findByText('无法读取模型状态')).toBeInTheDocument();
+    expect(await panel.findByRole('alert')).toHaveTextContent('Qwen 状态读取失败');
     fireEvent.click(panel.getByRole('button', { name: '重试检查' }));
 
-    await waitFor(() => expect(smo.components.restore).toHaveBeenCalledWith('image'));
-    expect(await panel.findByText('图像组件已就绪')).toBeInTheDocument();
+    await waitFor(() => expect(smo.imageModels.getState).toHaveBeenCalledTimes(2));
+    expect(await panel.findByText('Qwen Image 2.1 已就绪')).toBeInTheDocument();
   });
 
-  test('图像组件安装显示进度并在 ready 后恢复生成', async () => {
+  test('图像模型安装显示进度并在 ready 后恢复生成', async () => {
     const installGate = deferred<void>();
-    let imageState = componentState('image', {
+    let imageState = imageModelState('qwen-image-2.1', {
       status: 'missing',
       downloadedBytes: 0,
       totalBytes: 2048,
     });
-    smo.components.getState.mockImplementation(async (id: MediaComponentId) =>
-      id === 'image' ? imageState : componentState(id),
-    );
-    smo.components.install.mockImplementation(async (id: MediaComponentId) => {
-      if (id === 'image') {
-        imageState = componentState('image', {
-          status: 'installing',
-          downloadedBytes: 1024,
-          totalBytes: 2048,
-          currentFile: 'diffusion_models/qwen_image_2.1_int8_convrot.safetensors',
-          active: true,
-        });
-        await installGate.promise;
-        imageState = componentState('image');
-      }
+    smo.imageModels.getState.mockImplementation(async () => imageState);
+    smo.imageModels.install.mockImplementation(async () => {
+      imageState = imageModelState('qwen-image-2.1', {
+        status: 'installing',
+        downloadedBytes: 1024,
+        totalBytes: 2048,
+        currentFile: 'diffusion_models/qwen_image_2.1_int8_convrot.safetensors',
+        active: true,
+      });
+      await installGate.promise;
+      imageState = imageModelState();
       return imageState;
     });
     const { panel } = await renderImage();
 
-    fireEvent.click(await panel.findByRole('button', { name: '安装图像组件' }));
+    fireEvent.click(await panel.findByRole('button', { name: '下载并安装' }));
     expect(await panel.findByText('50%')).toBeInTheDocument();
-    expect(panel.getByRole('progressbar', { name: '图像组件安装进度' })).toHaveAttribute(
+    expect(panel.getByRole('progressbar', { name: '模型下载进度' })).toHaveAttribute(
       'value',
       '1024',
     );
     expect(panel.getByRole('button', { name: '生成图像' })).toBeDisabled();
 
     await act(async () => installGate.resolve());
-    expect(await panel.findByText('图像组件已就绪')).toBeInTheDocument();
+    expect(await panel.findByText('Qwen Image 2.1 已就绪')).toBeInTheDocument();
     await waitForImageReady();
   });
 

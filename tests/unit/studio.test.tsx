@@ -24,6 +24,10 @@ import type {
   Work,
 } from '../../src/shared/types';
 import type { SanmaoStreamEvent } from '../../src/shared/sanmao';
+import {
+  loadImageModelRegistry,
+  type ImageModelId,
+} from '../../src/shared/image-models';
 
 const avatar: Avatar = {
   id: 'avatar-1',
@@ -134,6 +138,12 @@ function createSmoMock() {
     jobs: { start: vi.fn(), retry: vi.fn(), cancel: vi.fn(), getState: vi.fn() },
     speech: { getCapabilities: vi.fn() },
     components: { getState: vi.fn(), restore: vi.fn(), install: vi.fn(), cancel: vi.fn() },
+    imageModels: {
+      list: vi.fn(),
+      getState: vi.fn(),
+      install: vi.fn(),
+      cancel: vi.fn(),
+    },
     recordings: { save: vi.fn(), discard: vi.fn() },
     files: {
       selectImage: vi.fn(),
@@ -180,6 +190,7 @@ function createSmoMock() {
 }
 
 const smo = createSmoMock();
+const imageModelDefinitions = loadImageModelRegistry();
 
 async function renderStudio() {
   render(<App />);
@@ -288,6 +299,28 @@ beforeEach(() => {
     active: false,
   }));
   smo.components.cancel.mockResolvedValue(undefined);
+  smo.imageModels.list.mockResolvedValue(imageModelDefinitions);
+  smo.imageModels.getState.mockImplementation(async (modelId: ImageModelId) => ({
+    id: 'image' as const,
+    modelId,
+    status: 'ready' as const,
+    downloadedBytes: 1024,
+    totalBytes: 1024,
+    currentFile: null,
+    error: null,
+    active: false,
+  }));
+  smo.imageModels.install.mockImplementation(async (modelId: ImageModelId) => ({
+    id: 'image' as const,
+    modelId,
+    status: 'ready' as const,
+    downloadedBytes: 1024,
+    totalBytes: 1024,
+    currentFile: null,
+    error: null,
+    active: false,
+  }));
+  smo.imageModels.cancel.mockResolvedValue(undefined);
   smo.llm.getProfile.mockResolvedValue(null);
   smo.llm.saveProfile.mockResolvedValue(undefined);
   smo.llm.polish.mockRejectedValue(new Error('Unexpected polish'));

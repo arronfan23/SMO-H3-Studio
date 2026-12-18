@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Image as ImageIcon } from 'lucide-react';
 import {
   ASPECT_RATIO_OPTIONS,
@@ -10,13 +10,13 @@ import {
   IMAGE_RESOLUTION_OPTIONS,
   type ImageResolutionMegapixels,
 } from '../shared/image-options';
-import type { MediaComponentId, MediaComponentState } from '../shared/media-components';
+import type { ImageModelId } from '../shared/image-models';
 import {
   resolveH3Resolution,
   resolveResolutionForDimensions,
   type H3Resolution,
 } from '../shared/resolution';
-import { ComponentGate } from './ComponentGate';
+import { ImageModelPicker, useImageModelCatalog } from './ImageModelPicker';
 import { JobStatus } from './JobStatus';
 import { ReferenceImagePicker } from './ReferenceImagePicker';
 import { StepNumberField } from './StepNumberField';
@@ -70,12 +70,8 @@ export function ImageForm({
   );
   const [seed, setSeed] = useState<number>(DEFAULT_IMAGE_OPTIONS.seed);
   const [steps, setSteps] = useState<number>(DEFAULT_IMAGE_OPTIONS.steps);
-  const [component, setComponent] = useState<MediaComponentState | null>(null);
-  const [componentLoading, setComponentLoading] = useState(true);
-  const [componentError, setComponentError] = useState<string | null>(null);
-  const [componentOperation, setComponentOperation] = useState<
-    'install' | 'cancel' | null
-  >(null);
+  const [modelId, setModelId] = useState<ImageModelId>('qwen-image-2.1');
+  const stepsCustomizedRef = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [jobId, setJobId] = useState<string | null>(null);
@@ -121,20 +117,28 @@ export function ImageForm({
   const mountedRef = useRef(false);
   const generationRef = useRef(false);
   const awaitingSynchronizationRef = useRef<number | null>(null);
-  const componentRequestRef = useRef(0);
-  const componentPollRef = useRef(0);
-  const componentOperationRef = useRef(0);
-  const activeComponentOperationRef = useRef<'install' | 'cancel' | null>(null);
   const textImageTabRef = useRef<HTMLButtonElement>(null);
   const referenceImageTabRef = useRef<HTMLButtonElement>(null);
+  const {
+    models: imageModels,
+    state: imageModel,
+    loading: imageModelLoading,
+    catalogError: imageModelCatalogError,
+    stateError: imageModelError,
+    operation: imageModelOperation,
+    install: installImageModel,
+    cancel: cancelImageModel,
+    retry: retryImageModel,
+  } = useImageModelCatalog(modelId, interactionActive, submitting || busy);
+  const currentImageModel = imageModels.find((model) => model.id === modelId) ?? null;
+  const currentModelReady =
+    imageModel?.modelId === modelId && imageModel.status === 'ready';
+  const supportsReferenceImages = modelId === 'qwen-image-2.1';
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      componentRequestRef.current += 1;
-      componentPollRef.current += 1;
-      componentOperationRef.current += 1;
     };
   }, []);
 
@@ -149,236 +153,12 @@ export function ImageForm({
     setError((current) => current === JOB_SYNC_ERROR ? null : current);
   }, [syncRevision]);
 
-  const refreshComponent = useCallback(async (id: MediaComponentId): Promise<void> => {
-    if (!interactionActiveRef.current) {
-      return;
-    }
-    const requestId = ++componentRequestRef.current;
-    setComponentLoading(true);
-    setComponentError(null);
-    try {
-      const next = await window.smo.components.getState(id);
-      if (
-        mountedRef.current &&
-        interactionActiveRef.current &&
-        requestId === componentRequestRef.current
-      ) {
-        componentPollRef.current += 1;
-        setComponent(next);
-      }
-    } catch (loadError) {
-      if (
-        mountedRef.current &&
-        interactionActiveRef.current &&
-        requestId === componentRequestRef.current
-      ) {
-        setComponentError(errorMessage(loadError));
-      }
-    } finally {
-      if (mountedRef.current && requestId === componentRequestRef.current) {
-        setComponentLoading(false);
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!interactionActive) {
-      componentRequestRef.current += 1;
-      componentPollRef.current += 1;
-      componentOperationRef.current += 1;
-      activeComponentOperationRef.current = null;
-      setComponentOperation(null);
-      setComponentLoading(false);
-      return;
-    }
-    void refreshComponent('image');
-  }, [interactionActive, refreshComponent]);
-
-  useEffect(() => {
-    if (
-      !interactionActive ||
-      (component?.status !== 'checking' && component?.status !== 'installing')
-    ) {
-      return;
-    }
-    let current = true;
-    let timer: number | null = null;
-    const poll = async (): Promise<void> => {
-      if (!interactionActiveRef.current) {
-        return;
-      }
-      const pollId = ++componentPollRef.current;
-      try {
-        const next = await window.smo.components.getState('image');
-        if (
-          current &&
-          mountedRef.current &&
-          interactionActiveRef.current &&
-          pollId === componentPollRef.current
-        ) {
-          setComponent(next);
-          setComponentError(null);
-        }
-      } catch (pollError) {
-        if (
-          current &&
-          mountedRef.current &&
-          interactionActiveRef.current &&
-          pollId === componentPollRef.current
-        ) {
-          setComponentError(errorMessage(pollError));
-        }
-      } finally {
-        if (current && interactionActiveRef.current) {
-          timer = window.setTimeout(() => void poll(), 250);
-        }
-      }
-    };
-    void poll();
-    return () => {
-      current = false;
-      componentPollRef.current += 1;
-      if (timer !== null) {
-        window.clearTimeout(timer);
-      }
-    };
-  }, [component?.status, interactionActive]);
-
-  const restoreComponent = async (id: MediaComponentId): Promise<void> => {
-    if (!interactionActiveRef.current || activeComponentOperationRef.current !== null) {
-      return;
-    }
-    const requestId = ++componentRequestRef.current;
-    componentPollRef.current += 1;
-    setComponentLoading(true);
-    setComponentError(null);
-    setComponent((previous) =>
-      previous?.id === id
-        ? {
-            ...previous,
-            status: 'checking',
-            downloadedBytes: 0,
-            currentFile: null,
-            error: null,
-            active: false,
-          }
-        : previous,
-    );
-    try {
-      const next = await window.smo.components.restore(id);
-      if (
-        mountedRef.current &&
-        interactionActiveRef.current &&
-        requestId === componentRequestRef.current
-      ) {
-        componentPollRef.current += 1;
-        setComponent(next);
-      }
-    } catch (restoreError) {
-      if (
-        mountedRef.current &&
-        interactionActiveRef.current &&
-        requestId === componentRequestRef.current
-      ) {
-        setComponentError(errorMessage(restoreError));
-      }
-    } finally {
-      if (mountedRef.current && requestId === componentRequestRef.current) {
-        setComponentLoading(false);
-      }
-    }
-  };
-
-  const installComponent = async (id: MediaComponentId): Promise<void> => {
-    if (
-      !interactionActiveRef.current ||
-      busy ||
-      activeComponentOperationRef.current !== null
-    ) {
-      return;
-    }
-    const operationId = ++componentOperationRef.current;
-    activeComponentOperationRef.current = 'install';
-    componentRequestRef.current += 1;
-    setComponentOperation('install');
-    setComponentError(null);
-    setComponent((previous) =>
-      previous?.id === id
-        ? { ...previous, status: 'installing', active: true, error: null }
-        : previous,
-    );
-    const isCurrent = (): boolean =>
-      mountedRef.current &&
-      interactionActiveRef.current &&
-      operationId === componentOperationRef.current;
-    try {
-      const next = await window.smo.components.install(id);
-      if (isCurrent()) {
-        componentPollRef.current += 1;
-        setComponent(next);
-      }
-    } catch (installError) {
-      if (isCurrent()) {
-        componentPollRef.current += 1;
-        setComponentError(errorMessage(installError));
-        try {
-          const latest = await window.smo.components.getState(id);
-          if (isCurrent()) {
-            componentPollRef.current += 1;
-            setComponent(latest);
-          }
-        } catch {
-          // Keep the install error visible if the follow-up state read also fails.
-        }
-      }
-    } finally {
-      if (isCurrent()) {
-        activeComponentOperationRef.current = null;
-        setComponentOperation(null);
-      }
-    }
-  };
-
-  const cancelComponent = async (id: MediaComponentId): Promise<void> => {
-    if (
-      !interactionActiveRef.current ||
-      activeComponentOperationRef.current === 'cancel'
-    ) {
-      return;
-    }
-    const operationId = ++componentOperationRef.current;
-    activeComponentOperationRef.current = 'cancel';
-    setComponentOperation('cancel');
-    setComponentError(null);
-    const isCurrent = (): boolean =>
-      mountedRef.current &&
-      interactionActiveRef.current &&
-      operationId === componentOperationRef.current;
-    try {
-      await window.smo.components.cancel(id);
-      const latest = await window.smo.components.getState(id);
-      if (isCurrent()) {
-        componentPollRef.current += 1;
-        setComponent(latest);
-      }
-    } catch (cancelError) {
-      if (isCurrent()) {
-        setComponentError(errorMessage(cancelError));
-      }
-    } finally {
-      if (isCurrent()) {
-        activeComponentOperationRef.current = null;
-        setComponentOperation(null);
-      }
-    }
-  };
-
   const generationDisabled =
     !interactionActive ||
     submitting ||
     busy ||
-    component?.status !== 'ready' ||
-    componentOperation !== null ||
+    !currentModelReady ||
+    imageModelOperation !== null ||
     (imageMode === 'reference' &&
       (referenceImagePaths.length === 0 ||
         referenceResolution === null ||
@@ -416,8 +196,8 @@ export function ImageForm({
       !interactionActiveRef.current ||
       generationRef.current ||
       busy ||
-      component?.status !== 'ready' ||
-      componentOperation !== null
+      !currentModelReady ||
+      imageModelOperation !== null
     ) {
       return;
     }
@@ -460,6 +240,7 @@ export function ImageForm({
     try {
       const result = await window.smo.jobs.start({
         mode: 'image',
+        modelId,
         prompt: text,
         width,
         height,
@@ -542,6 +323,7 @@ export function ImageForm({
   );
 
   const focusImageMode = (nextMode: ImageMode): void => {
+    if (nextMode === 'reference' && !supportsReferenceImages) return;
     setImageMode(nextMode);
     (nextMode === 'text' ? textImageTabRef : referenceImageTabRef).current?.focus();
   };
@@ -549,11 +331,11 @@ export function ImageForm({
   const handleImageModeKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
     let nextMode: ImageMode | null = null;
     if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-      nextMode = imageMode === 'text' ? 'reference' : 'text';
+      nextMode = supportsReferenceImages && imageMode === 'text' ? 'reference' : 'text';
     } else if (event.key === 'Home') {
       nextMode = 'text';
     } else if (event.key === 'End') {
-      nextMode = 'reference';
+      nextMode = supportsReferenceImages ? 'reference' : 'text';
     }
     if (nextMode !== null) {
       event.preventDefault();
@@ -561,19 +343,24 @@ export function ImageForm({
     }
   };
 
+  const changeModel = (nextModelId: ImageModelId): void => {
+    if (submitting || busy || nextModelId === modelId) return;
+    const nextModel = imageModels.find((model) => model.id === nextModelId);
+    if (!stepsCustomizedRef.current && nextModel) {
+      setSteps(nextModel.defaultSteps);
+    }
+    setModelId(nextModelId);
+    if (nextModelId !== 'qwen-image-2.1') setImageMode('text');
+    setError(null);
+  };
+
+  const changeSteps = (value: number): void => {
+    stepsCustomizedRef.current = true;
+    setSteps(value);
+  };
+
   return (
     <section className="image-workspace" aria-label="图像制作">
-      <ComponentGate
-        id="image"
-        state={component}
-        loading={componentLoading}
-        error={componentError}
-        operation={componentOperation}
-        generationBusy={busy}
-        install={installComponent}
-        cancel={cancelComponent}
-        retry={restoreComponent}
-      />
       <StudioWorkspace
         editor={
           <form
@@ -585,6 +372,20 @@ export function ImageForm({
               void startGeneration();
             }}
           >
+        <ImageModelPicker
+          modelId={modelId}
+          models={imageModels}
+          state={imageModel}
+          loading={imageModelLoading}
+          catalogError={imageModelCatalogError}
+          stateError={imageModelError}
+          operation={imageModelOperation}
+          disabled={!interactionActive || submitting || busy}
+          onModelChange={changeModel}
+          install={installImageModel}
+          cancel={cancelImageModel}
+          retry={retryImageModel}
+        />
         <div
           className="tab-list"
           role="tablist"
@@ -610,12 +411,21 @@ export function ImageForm({
             role="tab"
             aria-selected={imageMode === 'reference'}
             aria-controls="reference-image-panel"
-            tabIndex={imageMode === 'reference' ? 0 : -1}
+            tabIndex={imageMode === 'reference' && supportsReferenceImages ? 0 : -1}
+            disabled={!supportsReferenceImages}
+            title={supportsReferenceImages
+              ? undefined
+              : '当前模型仅支持文字生图；参考图与参考提示词草稿会保留。'}
             onClick={() => focusImageMode('reference')}
           >
             参考生图
           </button>
         </div>
+        {!supportsReferenceImages && (
+          <p className="skill-description image-reference-notice" role="status">
+            当前模型仅支持文字生图，参考图和参考提示词草稿已保留。
+          </p>
+        )}
 
         <div className="field">
           <label htmlFor={imageMode === 'text' ? 'text-image-prompt' : 'reference-image-prompt'}>
@@ -716,11 +526,11 @@ export function ImageForm({
             id="image-steps"
             label="采样步数"
             value={steps}
-            recommended={25}
+            recommended={currentImageModel?.defaultSteps ?? DEFAULT_IMAGE_OPTIONS.steps}
             min={1}
             max={100}
             disabled={submitting || busy}
-            onChange={setSteps}
+            onChange={changeSteps}
           />
         </div>
 
