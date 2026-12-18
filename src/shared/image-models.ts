@@ -1,11 +1,20 @@
 import { z } from 'zod';
 import mediaComponents from '../../resources/environment/media-components.json';
 import imageModels from '../../resources/environment/image-models.json';
-import type { MediaComponentFile } from './media-components';
+import type { MediaComponentFile, MediaComponentState } from './media-components';
 
-export type ImageModelId = 'qwen-image-2.1' | 'krea2-turbo' | 'anima-turbo';
+export const IMAGE_MODEL_IDS = [
+  'qwen-image-2.1',
+  'krea2-turbo',
+  'anima-turbo',
+] as const;
+export type ImageModelId = (typeof IMAGE_MODEL_IDS)[number];
 export type ImageModelFamily = 'qwen' | 'krea' | 'anima';
 export type ImageModelFile = MediaComponentFile;
+
+export interface ImageModelState extends MediaComponentState {
+  modelId: ImageModelId;
+}
 
 export interface ImageModelDefinition {
   id: ImageModelId;

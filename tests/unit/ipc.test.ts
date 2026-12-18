@@ -28,6 +28,7 @@ import { SanmaoService } from '../../src/main/sanmao-service';
 import { SkillsService } from '../../src/main/skills';
 import { Store } from '../../src/main/store';
 import { MediaRegistry } from '../../src/main/media';
+import { loadImageModelRegistry } from '../../src/shared/image-models';
 import {
   createIpcSchema,
   IPC_CHANNELS,
@@ -165,6 +166,12 @@ const speechComponentState = {
   active: false,
 } as const;
 
+const imageModelState = {
+  ...speechComponentState,
+  id: 'image',
+  modelId: 'qwen-image-2.1',
+} as const;
+
 class TestIpcRegistry implements IpcHandlerRegistry {
   readonly handlers = new Map<string, IpcHandler>();
   readonly events: Array<[string, unknown]> = [];
@@ -248,6 +255,12 @@ async function createHarness(overrides: Partial<IpcServices> = {}) {
       getState: () => ({ ...speechComponentState }),
       restore: async () => ({ ...speechComponentState }),
       install: async () => ({ ...speechComponentState }),
+      cancel: () => undefined,
+    },
+    imageModels: {
+      list: () => [],
+      getState: () => ({ ...imageModelState }),
+      install: async () => ({ ...imageModelState }),
       cancel: () => undefined,
     },
     retryWork: async () => ({ id: 'injected-retry' }),
@@ -788,6 +801,11 @@ describe('IPC input schema', () => {
     { channel: 'components:restore', payload: { id: 'speech', extra: true } },
     { channel: 'components:install', payload: { id: 'speech', extra: true } },
     { channel: 'components:cancel', payload: { id: 'image', force: true } },
+    { channel: 'imageModels:list', payload: { extra: true } },
+    { channel: 'imageModels:getState', payload: {} },
+    { channel: 'imageModels:getState', payload: { modelId: 'other' } },
+    { channel: 'imageModels:install', payload: { modelId: 'krea2-turbo', url: 'https://evil.test' } },
+    { channel: 'imageModels:cancel', payload: { modelId: 'anima-turbo', path: '../escape' } },
   ])('speech component IPC rejects a non-strict payload: %j', (request) => {
     expect(() => createIpcSchema().parse(request)).toThrow();
   });
@@ -798,6 +816,10 @@ describe('IPC input schema', () => {
     { channel: 'components:restore', payload: { id: 'image' } },
     { channel: 'components:install', payload: { id: 'image' } },
     { channel: 'components:cancel', payload: { id: 'speech' } },
+    { channel: 'imageModels:list', payload: {} },
+    { channel: 'imageModels:getState', payload: { modelId: 'qwen-image-2.1' } },
+    { channel: 'imageModels:install', payload: { modelId: 'krea2-turbo' } },
+    { channel: 'imageModels:cancel', payload: { modelId: 'anima-turbo' } },
   ])('speech component IPC accepts a controlled payload: %j', (request) => {
     expect(createIpcSchema().parse(request)).toEqual(request);
   });
@@ -811,6 +833,7 @@ describe('IPC input schema', () => {
     'comfy:health',
     'comfy:start',
     'hardware:detect',
+    'imageModels:list',
   ])('accepts %s with an empty payload', (channel) => {
     const request = { channel, payload: {} };
 
@@ -1368,6 +1391,30 @@ describe('main-process IPC handlers', () => {
     expect(install).toHaveBeenCalledWith('image');
     await harness.invoke('components:cancel', { id: 'speech' });
     expect(cancel).toHaveBeenCalledWith('speech');
+  });
+
+  test('dispatches image model list, state, install, and cancel', async () => {
+    const definitions = loadImageModelRegistry();
+    const list = vi.fn(() => definitions);
+    const getState = vi.fn(() => ({ ...imageModelState }));
+    const install = vi.fn(async () => ({ ...imageModelState }));
+    const cancel = vi.fn(() => undefined);
+    const harness = await createHarness({
+      imageModels: { list, getState, install, cancel },
+    });
+
+    await expect(harness.invoke('imageModels:list')).resolves.toEqual(definitions);
+    expect(list).toHaveBeenCalledTimes(1);
+    await expect(
+      harness.invoke('imageModels:getState', { modelId: 'qwen-image-2.1' }),
+    ).resolves.toEqual(imageModelState);
+    expect(getState).toHaveBeenCalledWith('qwen-image-2.1');
+    await expect(
+      harness.invoke('imageModels:install', { modelId: 'krea2-turbo' }),
+    ).resolves.toEqual(imageModelState);
+    expect(install).toHaveBeenCalledWith('krea2-turbo');
+    await harness.invoke('imageModels:cancel', { modelId: 'anima-turbo' });
+    expect(cancel).toHaveBeenCalledWith('anima-turbo');
   });
 
   test('dispatches Sanmao config, connection, stream, and cancellation', async () => {
@@ -2530,6 +2577,7 @@ describe('preload API', () => {
       'environment',
       'files',
       'hardware',
+      'imageModels',
       'jobs',
       'llm',
       'recordings',
@@ -2560,6 +2608,12 @@ describe('preload API', () => {
       'getState',
       'install',
       'restore',
+    ]);
+    expect(Object.keys(api.imageModels).sort()).toEqual([
+      'cancel',
+      'getState',
+      'install',
+      'list',
     ]);
     expect(Object.keys(api.environment).sort()).toEqual([
       'cancel',
@@ -2691,6 +2745,26 @@ describe('preload API', () => {
       channel: 'components:cancel',
       payload: { id: 'speech' },
       call: (smo: SmoApi) => smo.components.cancel('speech'),
+    },
+    {
+      channel: 'imageModels:list',
+      payload: {},
+      call: (smo: SmoApi) => smo.imageModels.list(),
+    },
+    {
+      channel: 'imageModels:getState',
+      payload: { modelId: 'qwen-image-2.1' },
+      call: (smo: SmoApi) => smo.imageModels.getState('qwen-image-2.1'),
+    },
+    {
+      channel: 'imageModels:install',
+      payload: { modelId: 'krea2-turbo' },
+      call: (smo: SmoApi) => smo.imageModels.install('krea2-turbo'),
+    },
+    {
+      channel: 'imageModels:cancel',
+      payload: { modelId: 'anima-turbo' },
+      call: (smo: SmoApi) => smo.imageModels.cancel('anima-turbo'),
     },
     {
       channel: 'jobs:getState',

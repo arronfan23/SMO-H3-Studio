@@ -11,6 +11,12 @@ import type {
   MediaComponentId,
   MediaComponentState,
 } from './media-components';
+import {
+  IMAGE_MODEL_IDS,
+  type ImageModelDefinition,
+  type ImageModelId,
+  type ImageModelState,
+} from './image-models';
 import type {
   Avatar,
   GenerationRequest,
@@ -75,6 +81,10 @@ export const IPC_CHANNELS = [
   'components:restore',
   'components:install',
   'components:cancel',
+  'imageModels:list',
+  'imageModels:getState',
+  'imageModels:install',
+  'imageModels:cancel',
   'files:selectImage',
   'files:selectAudio',
   'files:authorizeDroppedImage',
@@ -333,6 +343,9 @@ const generationRequestSchema = z.union([
 const componentIdSchema = z
   .enum(['speech', 'image']) satisfies z.ZodType<MediaComponentId>;
 const componentRequestSchema = z.object({ id: componentIdSchema }).strict();
+const imageModelRequestSchema = z
+  .object({ modelId: z.enum(IMAGE_MODEL_IDS) })
+  .strict() satisfies z.ZodType<{ modelId: ImageModelId }>;
 
 const llmProfileInputSchema = z
   .object({
@@ -476,6 +489,10 @@ export function createIpcSchema() {
     requestSchema('components:restore', componentRequestSchema),
     requestSchema('components:install', componentRequestSchema),
     requestSchema('components:cancel', componentRequestSchema),
+    requestSchema('imageModels:list', emptyPayload),
+    requestSchema('imageModels:getState', imageModelRequestSchema),
+    requestSchema('imageModels:install', imageModelRequestSchema),
+    requestSchema('imageModels:cancel', imageModelRequestSchema),
     requestSchema('files:selectImage', emptyPayload),
     requestSchema('files:selectAudio', emptyPayload),
     requestSchema(
@@ -650,6 +667,12 @@ export interface SmoApi {
     restore(id: MediaComponentId): Promise<MediaComponentState>;
     install(id: MediaComponentId): Promise<MediaComponentState>;
     cancel(id: MediaComponentId): Promise<void>;
+  };
+  readonly imageModels: {
+    list(): Promise<ImageModelDefinition[]>;
+    getState(modelId: ImageModelId): Promise<ImageModelState>;
+    install(modelId: ImageModelId): Promise<ImageModelState>;
+    cancel(modelId: ImageModelId): Promise<void>;
   };
 
   readonly files: {

@@ -33,7 +33,7 @@ import { detectHardware } from '../../src/main/hardware';
 import type { EnvironmentBackendInput } from '../../src/main/environment-setup';
 import type { EnvironmentPaths } from '../../src/shared/environment';
 import * as downloadModule from '../../src/main/download';
-import { MediaComponentService } from '../../src/main/media-components';
+import { ImageModelService } from '../../src/main/image-model-service';
 import rawMediaComponentManifest from '../../resources/environment/media-components.json';
 import { audioSegmentFrameCount } from '../../src/main/long-audio-plan';
 
@@ -850,9 +850,10 @@ describe('createAppServices environment integration', () => {
       healthy: true,
     });
     cleanups.push(() => start.mockRestore());
-    const restore = vi.spyOn(MediaComponentService.prototype, 'restore').mockImplementation(
-      async (id) => ({
-        id,
+    const restore = vi.spyOn(ImageModelService.prototype, 'restore').mockImplementation(
+      async (modelId) => ({
+        id: 'image',
+        modelId,
         status: 'ready',
         downloadedBytes: 1,
         totalBytes: 1,
@@ -868,19 +869,121 @@ describe('createAppServices environment integration', () => {
     cleanups.push(() => download.mockRestore());
     const services = await createAppServices({ dataDirectory });
     cleanups.push(() => services.close());
-    const startupImageRestores = restore.mock.calls.filter(([id]) => id === 'image').length;
+    const startupImageRestores = restore.mock.calls.filter(
+      ([id]) => id === 'qwen-image-2.1',
+    ).length;
 
     await expect(services.environment.start({
       profileId: 'balanced-16gb',
       installRoot: dataDirectory,
     })).resolves.toMatchObject({ stage: 'ready', healthy: true });
     await vi.waitFor(() => {
-      expect(restore.mock.calls.filter(([id]) => id === 'image').length)
+      expect(restore.mock.calls.filter(([id]) => id === 'qwen-image-2.1').length)
         .toBe(startupImageRestores + 1);
     });
+    expect(restore.mock.calls.map(([id]) => id)).toEqual([
+      'qwen-image-2.1',
+      'krea2-turbo',
+      'anima-turbo',
+    ]);
     expect(startupImageRestores).toBe(0);
     expect(start).toHaveBeenCalledTimes(1);
     expect(download).not.toHaveBeenCalled();
+  });
+
+  test('does not let ready Qwen skip other model restoration and cancels all on close', async () => {
+    const dataDirectory = await useDataDirectory();
+    const readyConfig = {
+      schemaVersion: 1 as const,
+      runtimeId: 'sm120' as const,
+      runtimeRoot: join(dataDirectory, 'runtime', 'sm120'),
+      modelDirectory: join(dataDirectory, 'models', 'diffusion_models'),
+      outputDirectory: join(dataDirectory, 'output'),
+      profile: 'balanced-16gb' as const,
+      hardwareFingerprint: {
+        gpu: 'Test GPU',
+        vramGiB: 16,
+        ramGiB: 64,
+        cudaComputeCapability: '12.0',
+      },
+      manifestVersion: '1',
+      status: 'ready' as const,
+      createdAt: '2026-01-01T00:00:00+08:00',
+      updatedAt: '2026-01-01T00:00:00+08:00',
+    };
+    const readyState = {
+      config: readyConfig,
+      hardware: null,
+      selection: null,
+      installRoot: dataDirectory,
+      stage: 'ready' as const,
+      progress: { downloadedBytes: 0, totalBytes: 0 },
+      error: null,
+      active: false,
+      healthy: true,
+    };
+    const validate = vi
+      .spyOn(EnvironmentSetupService.prototype, 'validate')
+      .mockResolvedValue(readyState);
+    cleanups.push(() => validate.mockRestore());
+    let qwenReady = false;
+    const getState = vi.spyOn(ImageModelService.prototype, 'getState').mockImplementation(
+      (modelId) => ({
+        id: 'image',
+        modelId,
+        status: modelId === 'qwen-image-2.1' && qwenReady ? 'ready' : 'missing',
+        downloadedBytes: 0,
+        totalBytes: 1,
+        currentFile: null,
+        error: null,
+        active: false,
+      }),
+    );
+    cleanups.push(() => getState.mockRestore());
+    const restore = vi.spyOn(ImageModelService.prototype, 'restore').mockImplementation(
+      async (modelId) => {
+        if (modelId === 'qwen-image-2.1') qwenReady = true;
+        return {
+          id: 'image',
+          modelId,
+          status: modelId === 'qwen-image-2.1' ? 'ready' : 'missing',
+          downloadedBytes: 0,
+          totalBytes: 1,
+          currentFile: null,
+          error: null,
+          active: false,
+        };
+      },
+    );
+    cleanups.push(() => restore.mockRestore());
+    const cancelAll = vi
+      .spyOn(ImageModelService.prototype, 'cancelAll')
+      .mockImplementation(() => undefined);
+    cleanups.push(() => cancelAll.mockRestore());
+    const services = await createAppServices({ dataDirectory });
+    cleanups.push(() => services.close());
+
+    await services.environment.validate();
+    await vi.waitFor(() => {
+      expect(restore.mock.calls.map(([id]) => id)).toEqual([
+        'qwen-image-2.1',
+        'krea2-turbo',
+        'anima-turbo',
+      ]);
+    });
+    await services.environment.validate();
+    await vi.waitFor(() => {
+      expect(restore.mock.calls.map(([id]) => id)).toEqual([
+        'qwen-image-2.1',
+        'krea2-turbo',
+        'anima-turbo',
+        'krea2-turbo',
+        'anima-turbo',
+      ]);
+    });
+
+    await services.close();
+    expect(cancelAll).toHaveBeenCalledTimes(1);
   });
 
   test('marks image installation failed when the post-install model refresh fails and allows retry', async () => {

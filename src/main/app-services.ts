@@ -29,6 +29,7 @@ import { createSpeechGenerationHandler } from './speech-generation';
 import { SpeechProcessManager } from './speech-process';
 import { SpeechRuntime } from './speech-runtime';
 import { MediaComponentService } from './media-components';
+import { ImageModelService } from './image-model-service';
 import { MediaAssetService } from './media-assets';
 import type { AudioConverter } from './audio-converter';
 import { RecordingService } from './recordings';
@@ -540,6 +541,7 @@ export async function createAppServices(
   let environmentSetup: EnvironmentSetupService | undefined;
   let recordings: RecordingService | undefined;
   let mediaComponents: MediaComponentService | undefined;
+  let imageModels: ImageModelService | undefined;
   let speechRuntime: SpeechRuntime | undefined;
   let speechProcess: SpeechProcessManager | undefined;
   let sanmao: SanmaoService | undefined;
@@ -724,13 +726,32 @@ export async function createAppServices(
       inspectImageRuntime: async () =>
         inspectImageRuntime(await comfy!.objectInfo()),
     });
+    imageModels = new ImageModelService({
+      dataDirectory,
+      mediaComponents,
+      modelDirectory: () => activeEnvironmentPaths.modelDirectory,
+      inspectImageRuntime: async (definition) => {
+        const objectInfo = await comfy!.objectInfo();
+        const missingNodes = definition.requiredNodes.filter(
+          (node) => !Object.hasOwn(objectInfo, node),
+        );
+        return {
+          missingNodes,
+          error: missingNodes.length > 0
+            ? `运行时需要支持 ${definition.displayName}`
+            : null,
+        };
+      },
+    });
     void mediaComponents.restore('speech').catch(() => undefined);
     const restoreImageComponents = (environmentChanged: boolean): void => {
-      if (environmentChanged) mediaComponents!.cancel('image');
-      if (!environmentChanged && mediaComponents!.getState('image').status === 'ready') {
-        return;
+      if (environmentChanged) imageModels!.cancelAll();
+      for (const { id } of imageModels!.list()) {
+        if (!environmentChanged && imageModels!.getState(id).status === 'ready') {
+          continue;
+        }
+        void imageModels!.restore(id).catch(() => undefined);
       }
-      void mediaComponents!.restore('image').catch(() => undefined);
     };
     const afterEnvironmentReady = async (
       operation: () => Promise<EnvironmentState>,
@@ -881,6 +902,7 @@ export async function createAppServices(
         },
       },
       components: mediaComponents,
+      imageModels,
       store,
       comfy,
       openComfy,
@@ -941,7 +963,7 @@ export async function createAppServices(
           await attempt('speech-process', () => closeSpeechProcess());
           await attempt('sanmao', () => sanmao!.close());
           await attempt('speech-components', () => mediaComponents!.cancel('speech'));
-          await attempt('image-components', () => mediaComponents!.cancel('image'));
+          await attempt('image-components', () => imageModels!.cancelAll());
           await attempt('comfy-process', () => activeComfyProcess!.close());
           await attempt('comfy-client', () => comfy!.close());
           await attempt('store', async () => {
@@ -976,7 +998,8 @@ export async function createAppServices(
     await speechProcess?.close().catch(() => undefined);
     sanmao?.close();
     mediaComponents?.cancel('speech');
-    mediaComponents?.cancel('image');
+    if (imageModels) imageModels.cancelAll();
+    else mediaComponents?.cancel('image');
     await activeComfyProcess?.close();
     await Promise.allSettled([
       comfy?.close() ?? Promise.resolve(),

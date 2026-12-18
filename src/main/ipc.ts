@@ -11,6 +11,7 @@ import type { SanmaoService } from './sanmao-service';
 import type { FileSanmaoConfigStore } from './sanmao-config';
 import type { Store } from './store';
 import type { MediaComponentService } from './media-components';
+import type { ImageModelService } from './image-model-service';
 import type { MediaAssetService } from './media-assets';
 import {
   createIpcSchema,
@@ -64,6 +65,7 @@ export interface IpcServices {
     getCapabilities: (speechMode: SpeechMode) => Promise<SpeechCapabilities>;
   };
   components: Pick<MediaComponentService, 'getState' | 'restore' | 'install' | 'cancel'>;
+  imageModels: Pick<ImageModelService, 'list' | 'getState' | 'install' | 'cancel'>;
   llm: Pick<LlmService, 'listModels' | 'testModel'>;
   skills: Pick<SkillsService, 'polish'>;
   llmConfig: LlmConfigStore;
@@ -172,6 +174,20 @@ async function dispatch(
       return services.components.install(request.payload.id);
     case 'components:cancel':
       services.components.cancel(request.payload.id);
+      return undefined;
+    case 'imageModels:list':
+      return services.imageModels.list();
+    case 'imageModels:getState':
+      return services.imageModels.getState(request.payload.modelId);
+    case 'imageModels:install':
+      if (services.jobCoordinator.activeCount > 0) {
+        throw new Error(
+          'Cannot install an image model while another generation is running',
+        );
+      }
+      return services.imageModels.install(request.payload.modelId);
+    case 'imageModels:cancel':
+      services.imageModels.cancel(request.payload.modelId);
       return undefined;
     case 'files:selectImage':
       return services.files.selectImage();

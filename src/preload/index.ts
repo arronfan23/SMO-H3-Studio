@@ -36,6 +36,14 @@ const api: SmoApi = {
       await ipcRenderer.invoke('components:cancel', { id });
     },
   },
+  imageModels: {
+    list: () => ipcRenderer.invoke('imageModels:list', {}),
+    getState: (modelId) => ipcRenderer.invoke('imageModels:getState', { modelId }),
+    install: (modelId) => ipcRenderer.invoke('imageModels:install', { modelId }),
+    cancel: async (modelId) => {
+      await ipcRenderer.invoke('imageModels:cancel', { modelId });
+    },
+  },
   files: {
     selectImage: () => ipcRenderer.invoke('files:selectImage', {}),
     selectAudio: () => ipcRenderer.invoke('files:selectAudio', {}),
