@@ -11,6 +11,7 @@
     "licenseUrl": "https://huggingface.co/Comfy-Org/Krea-2/blob/588feaf955b08b9ac4723eeb751752ab045dba71/README.md",
     "licenseNotes": "Review the Krea 2 Community License; download availability does not imply unrestricted commercial use.",
     "revision": "588feaf955b08b9ac4723eeb751752ab045dba71",
+    "totalBytes": 18638004998,
     "recommendedVramGiB": 16,
     "requiredNodes": [
       "UNETLoader",
@@ -64,6 +65,7 @@
     "licenseUrl": "https://huggingface.co/circlestone-labs/Anima/blob/1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101/README.md",
     "licenseNotes": "Non-commercial Circlestone Labs license; the official model card also declares applicable NVIDIA Open Model License Agreement terms.",
     "revision": "1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101",
+    "totalBytes": 5628171998,
     "recommendedVramGiB": 8,
     "requiredNodes": [
       "UNETLoader",

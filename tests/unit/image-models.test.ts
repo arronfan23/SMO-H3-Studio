@@ -43,6 +43,16 @@ function syncKreaOfficialUrls(manifest: ImageModelsManifest): void {
   }
 }
 
+function syncAnimaOfficialUrls(manifest: ImageModelsManifest): void {
+  const anima = manifest['anima-turbo'];
+  anima.sourceUrl = `https://huggingface.co/${anima.source}/tree/${anima.revision}`;
+  for (const file of anima.files) {
+    file.url =
+      `https://huggingface.co/${anima.source}/resolve/${anima.revision}/` +
+      `split_files/${file.path}`;
+  }
+}
+
 describe('image model registry', () => {
   test('loads Qwen, Krea 2, and Anima in the supported order with official pinned files', () => {
     const registry = loadImageModelRegistry();
@@ -55,16 +65,45 @@ describe('image model registry', () => {
     expect(registry[0].defaultSteps).toBe(25);
     expect(registry[1].defaultSteps).toBe(8);
     expect(registry[2].defaultSteps).toBe(8);
-    expect(registry[1].files[0]).toMatchObject({
-      path: 'diffusion_models/krea2_turbo_fp8_scaled.safetensors',
-      size: 13141730784,
-      sha256: 'eb4dd8c612cfd10f64f25b057e6e6bbcb5737c94a7372177e456dbf7579502f1',
-    });
-    expect(registry[2].files[0]).toMatchObject({
-      path: 'diffusion_models/anima-turbo-v1.2b.safetensors',
-      size: 4182230656,
-      sha256: '15e47432107d9786008f9f0e0825b84db65f5b1a83f9cb6bdae08bd612abc25e',
-    });
+    expect(registry[1].files).toHaveLength(3);
+    expect(registry[1].files).toMatchObject([
+      {
+        path: 'diffusion_models/krea2_turbo_fp8_scaled.safetensors',
+        size: 13141730784,
+        sha256: 'eb4dd8c612cfd10f64f25b057e6e6bbcb5737c94a7372177e456dbf7579502f1',
+      },
+      {
+        path: 'text_encoders/qwen3vl_4b_fp8_scaled.safetensors',
+        size: 5242467968,
+        sha256: '54bd5144df0bbc25dd6ccadfcb826b521445a1b06ae5a42570bdd2974ca87094',
+      },
+      {
+        path: 'vae/qwen_image_vae.safetensors',
+        size: 253806246,
+        sha256: 'a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f',
+      },
+    ]);
+    expect(registry[2].files).toHaveLength(3);
+    expect(registry[2].files).toMatchObject([
+      {
+        path: 'diffusion_models/anima-turbo-v1.2b.safetensors',
+        size: 4182230656,
+        sha256: '15e47432107d9786008f9f0e0825b84db65f5b1a83f9cb6bdae08bd612abc25e',
+      },
+      {
+        path: 'text_encoders/qwen_3_06b_base.safetensors',
+        size: 1192135096,
+        sha256: 'cd2a512003e2f9f3cd3c32a9c3573f820bb28c940f73c57b1ddaa983d9223eba',
+      },
+      {
+        path: 'vae/qwen_image_vae.safetensors',
+        size: 253806246,
+        sha256: 'a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f',
+      },
+    ]);
+    expect(registry[1].files[2].path).toBe(registry[2].files[2].path);
+    expect(registry[1].files[2].size).toBe(registry[2].files[2].size);
+    expect(registry[1].files[2].sha256).toBe(registry[2].files[2].sha256);
     expect(registry.some((model) => model.id.toLowerCase().includes('moss'))).toBe(false);
   });
 
@@ -171,17 +210,33 @@ describe('image model registry', () => {
 
     expect(qwen.license).toBe('qwen-research');
     expect(qwen.licenseUrl).toBe(
-      'https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE',
+      'https://huggingface.co/Comfy-Org/Qwen-Image-2.1/blob/aacf31a6d48e707f352ecba714cee0680da3479b/README.md',
     );
     expect(krea.license).toBe('krea-2-community-license');
     expect(krea.licenseUrl).toMatch(/^https:\/\/huggingface\.co\//);
     expect(anima.license).toBe('circlestone-labs-non-commercial-license');
     expect(anima.licenseUrl).toMatch(/^https:\/\/huggingface\.co\//);
     expect(anima.licenseNotes).toMatch(/NVIDIA Open Model License Agreement/);
+    for (const model of [qwen, krea, anima]) {
+      const licenseUrl = new URL(model.licenseUrl);
+      expect(licenseUrl.protocol).toBe('https:');
+      expect(licenseUrl.hostname).toBe('huggingface.co');
+      expect(licenseUrl.pathname.startsWith(`/${model.source}/`)).toBe(true);
+    }
   });
 
-  test('computes every model totalBytes from its files', () => {
-    for (const model of loadImageModelRegistry()) {
+  test('declares exact external totals and reuses the Qwen component total', () => {
+    expect(readManifest()).toMatchObject({
+      'krea2-turbo': { totalBytes: 18638004998 },
+      'anima-turbo': { totalBytes: 5628171998 },
+    });
+    const registry = loadImageModelRegistry();
+    expect(registry.map((model) => model.totalBytes)).toEqual([
+      17283091112,
+      18638004998,
+      5628171998,
+    ]);
+    for (const model of registry) {
       expect(model.totalBytes).toBe(
         model.files.reduce((total, file) => total + file.size, 0),
       );
@@ -190,6 +245,26 @@ describe('image model registry', () => {
 });
 
 describe('image model manifest schema', () => {
+  test('accepts matching totalBytes and rejects a one-byte mismatch', () => {
+    const manifest = readManifest();
+    Object.assign(manifest['krea2-turbo'], { totalBytes: 18638004998 });
+    Object.assign(manifest['anima-turbo'], { totalBytes: 5628171998 });
+
+    expect(imageModelsManifestSchema.safeParse(manifest).success).toBe(true);
+
+    Object.assign(manifest['krea2-turbo'], { totalBytes: 18638004997 });
+    const invalid = imageModelsManifestSchema.safeParse(manifest);
+    expect(invalid.success).toBe(false);
+    if (!invalid.success) {
+      expect(invalid.error.issues).toContainEqual(
+        expect.objectContaining({
+          path: ['krea2-turbo', 'totalBytes'],
+          message: expect.stringMatching(/sum/i),
+        }),
+      );
+    }
+  });
+
   test.each([
     ['revision', (manifest: ImageModelsManifest) => {
       manifest['krea2-turbo'].revision = 'main';
@@ -251,6 +326,72 @@ describe('image model manifest schema', () => {
     });
 
     expect(imageModelsManifestSchema.safeParse(manifest).success).toBe(false);
+  });
+
+  test.each([
+    ['krea2-turbo', 'https://example.com/license'],
+    ['krea2-turbo', 'https://huggingface.co/circlestone-labs/Anima/blob/main/README.md'],
+    ['anima-turbo', 'https://huggingface.co/Comfy-Org/Krea-2/blob/main/README.md'],
+  ] as const)('rejects a license URL outside the %s source repository', (id, licenseUrl) => {
+    const manifest = mutateManifest((candidate) => {
+      candidate[id].licenseUrl = licenseUrl;
+    });
+
+    expect(imageModelsManifestSchema.safeParse(manifest).success).toBe(false);
+  });
+
+  test.each(['.part', '.part.chunks.json', '.part.chunks.json.tmp', '.part.source'])(
+    'rejects a file collision with the download artifact %s',
+    (suffix) => {
+      const manifest = mutateManifest((candidate) => {
+        const [diffusion, textEncoder] = candidate['krea2-turbo'].files;
+        textEncoder.path = `${diffusion.path}${suffix}`;
+        syncKreaOfficialUrls(candidate);
+      });
+
+      expect(() => imageModelsManifestSchema.parse(manifest)).toThrow(/collision/i);
+    },
+  );
+
+  test('rejects parent and child install path collisions', () => {
+    const manifest = mutateManifest((candidate) => {
+      const [diffusion, textEncoder] = candidate['krea2-turbo'].files;
+      textEncoder.path = `${diffusion.path}/child.safetensors`;
+      syncKreaOfficialUrls(candidate);
+    });
+
+    expect(() => imageModelsManifestSchema.parse(manifest)).toThrow(/collision/i);
+  });
+
+  test('rejects download artifact collisions across models', () => {
+    const manifest = mutateManifest((candidate) => {
+      candidate['anima-turbo'].files[0].path =
+        `${candidate['krea2-turbo'].files[0].path}.part`;
+      syncAnimaOfficialUrls(candidate);
+    });
+
+    expect(() => imageModelsManifestSchema.parse(manifest)).toThrow(/collision/i);
+  });
+
+  test('allows the shared VAE only when path, size, and hash all match', () => {
+    expect(imageModelsManifestSchema.safeParse(readManifest()).success).toBe(true);
+  });
+
+  test('rejects a cross-model shared path with a different size', () => {
+    const manifest = mutateManifest((candidate) => {
+      candidate['anima-turbo'].files[2].size += 1;
+      candidate['anima-turbo'].files[1].size -= 1;
+    });
+
+    expect(() => imageModelsManifestSchema.parse(manifest)).toThrow(/mismatch|conflict/i);
+  });
+
+  test('rejects a cross-model shared path with a different hash', () => {
+    const manifest = mutateManifest((candidate) => {
+      candidate['anima-turbo'].files[2].sha256 = '0'.repeat(64);
+    });
+
+    expect(() => imageModelsManifestSchema.parse(manifest)).toThrow(/mismatch|conflict/i);
   });
 });
 

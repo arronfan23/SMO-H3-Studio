@@ -77,6 +77,139 @@ const revisionSchema = z
 const byteSizeSchema = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const nonEmptyStringSchema = z.string().trim().min(1);
 
+function downloadArtifactPaths(path: string): string[] {
+  return [
+    `${path}.part`,
+    `${path}.part.chunks.json`,
+    `${path}.part.chunks.json.tmp`,
+    `${path}.part.source`,
+  ];
+}
+
+function occupiedPaths(path: string): string[] {
+  return [path, ...downloadArtifactPaths(path)];
+}
+
+function pathsCollide(first: string, second: string): boolean {
+  const firstSegments = first.toLowerCase().split('/');
+  const secondSegments = second.toLowerCase().split('/');
+  const sharedLength = Math.min(firstSegments.length, secondSegments.length);
+  return firstSegments
+    .slice(0, sharedLength)
+    .every((segment, index) => segment === secondSegments[index]);
+}
+
+function addFileCollisionIssues(
+  files: ImageModelFile[],
+  context: z.RefinementCtx,
+): void {
+  const occupied: Array<{ path: string; index: number }> = [];
+  for (const [index, file] of files.entries()) {
+    for (const path of occupiedPaths(file.path)) {
+      const collision = occupied.find((candidate) => pathsCollide(candidate.path, path));
+      if (collision) {
+        context.addIssue({
+          code: 'custom',
+          message:
+            `Image model file or temporary-path collision: ` +
+            `${files[collision.index].path} and ${file.path}`,
+          path: ['files', index, 'path'],
+        });
+        break;
+      }
+    }
+    occupied.push(...occupiedPaths(file.path).map((path) => ({ path, index })));
+  }
+}
+
+function addTotalBytesIssue(
+  files: ImageModelFile[],
+  declaredTotalBytes: number,
+  context: z.RefinementCtx,
+): void {
+  const totalBytes = files.reduce((total, file) => total + file.size, 0);
+  if (!Number.isSafeInteger(totalBytes)) {
+    context.addIssue({
+      code: 'custom',
+      message: 'Image model total bytes must be a safe integer',
+      path: ['totalBytes'],
+    });
+  } else if (totalBytes !== declaredTotalBytes) {
+    context.addIssue({
+      code: 'custom',
+      message: 'Image model totalBytes must equal the sum of file sizes',
+      path: ['totalBytes'],
+    });
+  }
+}
+
+function isOfficialRepositoryUrl(value: string, source: string): boolean {
+  try {
+    const url = new URL(value);
+    const repositoryPath = `/${source}`;
+    return (
+      url.protocol === 'https:' &&
+      url.host === 'huggingface.co' &&
+      !url.username &&
+      !url.password &&
+      (url.pathname === repositoryPath || url.pathname.startsWith(`${repositoryPath}/`))
+    );
+  } catch {
+    return false;
+  }
+}
+
+interface CrossModelFileIssue {
+  modelId: string;
+  fileIndex: number;
+  message: string;
+}
+
+function crossModelFileIssues(
+  models: Array<{ id: string; files: ImageModelFile[] }>,
+): CrossModelFileIssue[] {
+  const issues: CrossModelFileIssue[] = [];
+  for (let firstIndex = 0; firstIndex < models.length; firstIndex += 1) {
+    for (let secondIndex = firstIndex + 1; secondIndex < models.length; secondIndex += 1) {
+      const firstModel = models[firstIndex];
+      const secondModel = models[secondIndex];
+      for (const firstFile of firstModel.files) {
+        for (const [fileIndex, secondFile] of secondModel.files.entries()) {
+          const samePath = firstFile.path.toLowerCase() === secondFile.path.toLowerCase();
+          if (samePath) {
+            if (firstFile.size !== secondFile.size || firstFile.sha256 !== secondFile.sha256) {
+              issues.push({
+                modelId: secondModel.id,
+                fileIndex,
+                message:
+                  `Cross-model content mismatch for ${secondFile.path}: ` +
+                  'shared paths must have the same size and SHA256',
+              });
+            }
+            continue;
+          }
+
+          const collision = occupiedPaths(firstFile.path).some((firstPath) =>
+            occupiedPaths(secondFile.path).some((secondPath) =>
+              pathsCollide(firstPath, secondPath),
+            ),
+          );
+          if (collision) {
+            issues.push({
+              modelId: secondModel.id,
+              fileIndex,
+              message:
+                `Cross-model file or temporary-path collision: ` +
+                `${firstFile.path} and ${secondFile.path}`,
+            });
+          }
+        }
+      }
+    }
+  }
+  return issues;
+}
+
 const imageModelFileSchema = z
   .object({
     url: httpsUrlSchema,
@@ -102,6 +235,7 @@ const imageModelEntrySchema = z
     licenseUrl: httpsUrlSchema,
     licenseNotes: nonEmptyStringSchema.optional(),
     revision: revisionSchema,
+    totalBytes: byteSizeSchema,
     recommendedVramGiB: z.number().int().positive(),
     requiredNodes: z.array(nonEmptyStringSchema).min(1),
     workflowFile: nonEmptyStringSchema,
@@ -113,28 +247,8 @@ const imageModelEntrySchema = z
   })
   .strict()
   .superRefine((model, context) => {
-    const paths = new Set<string>();
-    let totalBytes = 0;
-    for (const [index, file] of model.files.entries()) {
-      const normalizedPath = file.path.toLowerCase();
-      if (paths.has(normalizedPath)) {
-        context.addIssue({
-          code: 'custom',
-          message: `Duplicate image model path: ${file.path}`,
-          path: ['files', index, 'path'],
-        });
-      }
-      paths.add(normalizedPath);
-      totalBytes += file.size;
-      if (!Number.isSafeInteger(totalBytes)) {
-        context.addIssue({
-          code: 'custom',
-          message: 'Image model total bytes must be a safe integer',
-          path: ['files'],
-        });
-        break;
-      }
-    }
+    addFileCollisionIssues(model.files, context);
+    addTotalBytesIssue(model.files, model.totalBytes, context);
   });
 
 type ImageModelEntry = z.infer<typeof imageModelEntrySchema>;
@@ -193,6 +307,13 @@ export const imageModelsManifestSchema = z
           path: [id, 'sourceUrl'],
         });
       }
+      if (!isOfficialRepositoryUrl(model.licenseUrl, official.source)) {
+        context.addIssue({
+          code: 'custom',
+          message: `License URL must use the official ${official.source} repository`,
+          path: [id, 'licenseUrl'],
+        });
+      }
       for (const [index, file] of model.files.entries()) {
         const expectedUrl =
           `https://huggingface.co/${official.source}/resolve/${model.revision}/` +
@@ -205,6 +326,16 @@ export const imageModelsManifestSchema = z
           });
         }
       }
+    }
+    for (const issue of crossModelFileIssues([
+      { id: 'krea2-turbo', files: manifest['krea2-turbo'].files },
+      { id: 'anima-turbo', files: manifest['anima-turbo'].files },
+    ])) {
+      context.addIssue({
+        code: 'custom',
+        message: issue.message,
+        path: [issue.modelId, 'files', issue.fileIndex, 'path'],
+      });
     }
   });
 
@@ -220,27 +351,8 @@ const qwenImageComponentSchema = z
   })
   .strict()
   .superRefine((component, context) => {
-    const paths = new Set<string>();
-    let totalBytes = 0;
-    for (const [index, file] of component.files.entries()) {
-      const normalizedPath = file.path.toLowerCase();
-      if (paths.has(normalizedPath)) {
-        context.addIssue({
-          code: 'custom',
-          message: `Duplicate image model path: ${file.path}`,
-          path: ['files', index, 'path'],
-        });
-      }
-      paths.add(normalizedPath);
-      totalBytes += file.size;
-    }
-    if (!Number.isSafeInteger(totalBytes) || totalBytes !== component.totalBytes) {
-      context.addIssue({
-        code: 'custom',
-        message: 'Component totalBytes must equal the safe sum of file sizes',
-        path: ['totalBytes'],
-      });
-    }
+    addFileCollisionIssues(component.files, context);
+    addTotalBytesIssue(component.files, component.totalBytes, context);
   });
 
 const mediaImageManifestSchema = z
@@ -255,14 +367,6 @@ const mediaImageManifestSchema = z
   .passthrough();
 
 const QWEN_SOURCE = 'Comfy-Org/Qwen-Image-2.1';
-
-function sumFileSizes(files: ImageModelFile[]): number {
-  const totalBytes = files.reduce((total, file) => total + file.size, 0);
-  if (!Number.isSafeInteger(totalBytes)) {
-    throw new Error('Image model total bytes must be a safe integer');
-  }
-  return totalBytes;
-}
 
 function qwenModel(): ImageModelDefinition {
   const { image } = mediaImageManifestSchema.parse(mediaComponents).components;
@@ -286,10 +390,10 @@ function qwenModel(): ImageModelDefinition {
     source: QWEN_SOURCE,
     sourceUrl: `https://huggingface.co/${QWEN_SOURCE}/tree/${revision}`,
     license: 'qwen-research',
-    licenseUrl: 'https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE',
+    licenseUrl: `https://huggingface.co/${QWEN_SOURCE}/blob/${revision}/README.md`,
     revision,
     files,
-    totalBytes: sumFileSizes(files),
+    totalBytes: image.totalBytes,
     recommendedVramGiB: 16,
     requiredNodes: [
       'UNETLoader',
@@ -317,15 +421,18 @@ function externalModel(id: keyof ImageModelsManifest, entry: ImageModelEntry): I
     tags: [...entry.tags],
     requiredNodes: [...entry.requiredNodes],
     files: entry.files.map((file) => ({ ...file })),
-    totalBytes: sumFileSizes(entry.files),
+    totalBytes: entry.totalBytes,
   };
 }
 
 export function loadImageModelRegistry(): ImageModelDefinition[] {
   const manifest = imageModelsManifestSchema.parse(imageModels);
-  return [
+  const registry = [
     qwenModel(),
     externalModel('krea2-turbo', manifest['krea2-turbo']),
     externalModel('anima-turbo', manifest['anima-turbo']),
   ];
+  const [issue] = crossModelFileIssues(registry);
+  if (issue) throw new Error(issue.message);
+  return registry;
 }
