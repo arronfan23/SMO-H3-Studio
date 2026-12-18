@@ -408,19 +408,18 @@ export function createImageGenerationHandler(
         );
       }
     }
-    requireReadyModel(modelId);
-    if (jobCoordinator.activeCount > 0) {
-      throw new Error('Another generation is already running');
-    }
-
     let frozenRetryWorkflow: ImageWorkflowGraph | undefined;
     if (
       modelId !== DEFAULT_IMAGE_MODEL_ID &&
       executionOptions.workflowPath !== undefined
     ) {
+      const registeredRead = readFile(defaultWorkflowPath, 'utf8');
+      const requestedRead = workflowPath === defaultWorkflowPath
+        ? registeredRead
+        : readFile(workflowPath, 'utf8');
       const [requestedSource, registeredSource] = await Promise.all([
-        readFile(workflowPath, 'utf8'),
-        readFile(defaultWorkflowPath, 'utf8'),
+        requestedRead,
+        registeredRead,
       ]);
       const requestedGraph = JSON.parse(requestedSource) as ImageWorkflowGraph;
       const registeredGraph = JSON.parse(registeredSource) as ImageWorkflowGraph;
@@ -430,6 +429,10 @@ export function createImageGenerationHandler(
         );
       }
       frozenRetryWorkflow = registeredGraph;
+    }
+    requireReadyModel(modelId);
+    if (jobCoordinator.activeCount > 0) {
+      throw new Error('Another generation is already running');
     }
 
     const baseMetadata: WorkMetadata = {

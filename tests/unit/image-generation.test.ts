@@ -48,6 +48,29 @@ const { protocolRegisterFileProtocol } = vi.hoisted(() => ({
   protocolRegisterFileProtocol: vi.fn(() => true),
 }));
 
+const workflowReadControl = vi.hoisted(() => ({
+  current: null as {
+    path: string;
+    started: () => void;
+    wait: () => Promise<void>;
+  } | null,
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    readFile: async (...args: Parameters<typeof actual.readFile>) => {
+      const control = workflowReadControl.current;
+      if (control && String(args[0]) === control.path) {
+        control.started();
+        await control.wait();
+      }
+      return Reflect.apply(actual.readFile, undefined, args);
+    },
+  };
+});
+
 vi.mock('electron', () => ({
   app: {
     isPackaged: false,
@@ -331,6 +354,7 @@ function createRestartedImageRetry(
 }
 
 afterEach(async () => {
+  workflowReadControl.current = null;
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -1355,6 +1379,49 @@ describe('image retry and single-job coordination', () => {
       );
     },
   );
+
+  test('image external retry rechecks activeCount after deferred workflow reads', async () => {
+    const harness = await createHarness();
+    const readStarted = deferred();
+    const readGate = deferred();
+    const completionGate = deferred();
+    workflowReadControl.current = {
+      path: join(workflowsDirectory, 'krea2-turbo.json'),
+      started: () => readStarted.resolve(),
+      wait: () => readGate.promise,
+    };
+    const retryStart = Promise.resolve(
+      harness.startImage(
+        { ...harness.request, modelId: 'krea2-turbo', steps: 8 },
+        { workflowPath: 'krea2-turbo.json' },
+      ),
+    );
+    let occupyingId: string | undefined;
+
+    try {
+      await readStarted.promise;
+      harness.comfy.completionGate = completionGate;
+      const occupying = await harness.startImage(harness.request);
+      occupyingId = occupying.id;
+      await vi.waitFor(() =>
+        expect(harness.jobCoordinator.activeId).toBe(occupying.id),
+      );
+
+      readGate.resolve();
+      await expect(retryStart).rejects.toThrow(/another generation/i);
+      expect(harness.store.listWorks().map((work) => work.id)).toEqual([
+        occupying.id,
+      ]);
+    } finally {
+      workflowReadControl.current = null;
+      readGate.resolve();
+      completionGate.resolve();
+      await retryStart.catch(() => undefined);
+      if (occupyingId) {
+        await waitForWork(harness.store, occupyingId, 'done');
+      }
+    }
+  });
 
   test('image retries legacy metadata without modelId as Qwen', async () => {
     const harness = await createHarness();
