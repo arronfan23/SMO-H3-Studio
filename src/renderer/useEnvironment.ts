@@ -35,7 +35,8 @@ export function useEnvironment() {
   const [state, setState] = useState<EnvironmentState | null>(null);
   const [profile, setProfile] = useState<EnvironmentProfile>('conservative');
   const [installRoot, setInstallRoot] = useState('');
-  const [pending, setPending] = useState(false);
+  const [pendingOperation, setPendingOperation] = useState<EnvironmentOperation | null>(null);
+  const pending = pendingOperation !== null;
   const [initializing, setInitializing] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -75,7 +76,7 @@ export function useEnvironment() {
       const generation = generationRef.current;
       operationRef.current = token;
       if (mountedRef.current) {
-        setPending(true);
+        setPendingOperation(operation);
         setError(null);
         setPollError(null);
       }
@@ -95,7 +96,7 @@ export function useEnvironment() {
       } finally {
         if (operationRef.current === token) operationRef.current = null;
         if (mountedRef.current && generation === generationRef.current) {
-          setPending(false);
+          setPendingOperation(null);
         }
       }
     },
@@ -129,11 +130,12 @@ export function useEnvironment() {
   const importExisting = useCallback(
     () =>
       execute('import', async () => {
+        const profileId = profileRef.current;
         const runtimeRoot = await window.smo.environment.selectExistingRoot();
         if (runtimeRoot === null) return null;
         return window.smo.environment.importExisting({
           runtimeRoot,
-          profileId: profileRef.current,
+          profileId,
         });
       }),
     [execute],
@@ -241,7 +243,8 @@ export function useEnvironment() {
   }, [readInitial]);
 
   useEffect(() => {
-    if (!state || (!state.active && !pending)) return;
+    // Import owns the inputs while its picker is open; other pending operations keep polling.
+    if (!state || (!state.active && (!pending || pendingOperation === 'import'))) return;
     let cancelled = false;
     let polling = false;
 
@@ -268,7 +271,7 @@ export function useEnvironment() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [applyState, pending, state]);
+  }, [applyState, pending, pendingOperation, state]);
 
   return {
     state,

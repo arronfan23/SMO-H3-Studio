@@ -357,6 +357,83 @@ describe('first-launch environment wizard', () => {
     expect(screen.getByLabelText('性能档位')).toHaveValue('conservative');
   });
 
+  test('keeps user input when the existing environment picker is cancelled after a pending poll', async () => {
+    await renderDetectedWizard();
+    let resolvePicker: ((runtimeRoot: string | null) => void) | undefined;
+    smo.environment.selectExistingRoot.mockImplementation(
+      () => new Promise<string | null>((resolve) => { resolvePicker = resolve; }),
+    );
+    smo.environment.getState.mockResolvedValue(environmentState());
+    fireEvent.change(screen.getByLabelText('安装目录'), {
+      target: { value: 'E:\\Keep During Picker' },
+    });
+    fireEvent.change(screen.getByLabelText('性能档位'), {
+      target: { value: 'conservative' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '使用已有环境' }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+    });
+    await act(async () => {
+      resolvePicker?.(null);
+      await Promise.resolve();
+    });
+
+    expect(smo.environment.importExisting).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('安装目录')).toHaveValue('E:\\Keep During Picker');
+    expect(screen.getByLabelText('性能档位')).toHaveValue('conservative');
+  });
+
+  test('uses the profile captured when the existing environment picker opens', async () => {
+    await renderDetectedWizard();
+    let resolvePicker: ((runtimeRoot: string | null) => void) | undefined;
+    smo.environment.selectExistingRoot.mockImplementation(
+      () => new Promise<string | null>((resolve) => { resolvePicker = resolve; }),
+    );
+    smo.environment.getState.mockResolvedValue(environmentState());
+    fireEvent.change(screen.getByLabelText('性能档位'), {
+      target: { value: 'conservative' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '使用已有环境' }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+    });
+    await act(async () => {
+      resolvePicker?.('D:\\H3\\Runtime');
+      await Promise.resolve();
+    });
+
+    await expectStudio();
+    expect(smo.environment.importExisting).toHaveBeenCalledWith({
+      runtimeRoot: 'D:\\H3\\Runtime',
+      profileId: 'conservative',
+    });
+  });
+
+  test('continues pending polling for non-import operations', async () => {
+    await renderDetectedWizard();
+    let resolveDetect: ((next: EnvironmentState) => void) | undefined;
+    smo.environment.detect.mockImplementation(
+      () => new Promise<EnvironmentState>((resolve) => { resolveDetect = resolve; }),
+    );
+    smo.environment.getState.mockClear();
+    smo.environment.getState.mockResolvedValue(environmentState());
+
+    fireEvent.click(screen.getByRole('button', { name: '重新检测' }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+    });
+
+    expect(smo.environment.getState).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveDetect?.(environmentState());
+      await Promise.resolve();
+    });
+  });
+
   test('displays an existing environment import rejection', async () => {
     await renderDetectedWizard();
     smo.environment.selectExistingRoot.mockResolvedValue('D:\\H3\\Runtime');
