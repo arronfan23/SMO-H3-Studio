@@ -44,6 +44,7 @@ export function useImageModelCatalog(
   const [stateError, setStateError] = useState<string | null>(null);
   const [operation, setOperation] = useState<ModelOperation>(null);
   const [retryRevision, setRetryRevision] = useState(0);
+  const [catalogReloadRevision, setCatalogReloadRevision] = useState(0);
   const mountedRef = useRef(false);
   const activeRef = useRef(active);
   const busyRef = useRef(generationBusy);
@@ -94,7 +95,7 @@ export function useImageModelCatalog(
           setCatalogError(errorMessage(loadError));
         }
       });
-  }, [active, retryRevision]);
+  }, [active, retryRevision, catalogReloadRevision]);
 
   const refresh = useCallback(async (): Promise<void> => {
     if (!activeRef.current) return;
@@ -186,9 +187,9 @@ export function useImageModelCatalog(
       } finally {
         if (
           current &&
+          mountedRef.current &&
           activeRef.current &&
-          modelIdRef.current === modelId &&
-          pollId === pollRequestRef.current
+          modelIdRef.current === modelId
         ) {
           timer = window.setTimeout(() => void poll(), 250);
         }
@@ -292,16 +293,25 @@ export function useImageModelCatalog(
     if (activeRef.current) setRetryRevision((revision) => revision + 1);
   }, []);
 
+  const reloadCatalog = useCallback((): void => {
+    if (activeRef.current) {
+      setCatalogReloadRevision((revision) => revision + 1);
+    }
+  }, []);
+
   return {
     models,
     state,
-    loading,
+    loading:
+      loading ||
+      (active && state?.modelId !== modelId && stateError === null),
     catalogError,
     stateError,
     operation,
     install,
     cancel,
     retry,
+    reloadCatalog,
   };
 }
 
@@ -318,6 +328,7 @@ export function ImageModelPicker({
   install,
   cancel,
   retry,
+  reloadCatalog,
 }: {
   modelId: ImageModelId;
   models: ImageModelDefinition[];
@@ -331,6 +342,7 @@ export function ImageModelPicker({
   install: (modelId: ImageModelId) => Promise<void>;
   cancel: (modelId: ImageModelId) => Promise<void>;
   retry: () => void;
+  reloadCatalog: () => void;
 }) {
   const definition = models.find((model) => model.id === modelId) ?? null;
   const currentState = state?.modelId === modelId ? state : null;
@@ -379,9 +391,26 @@ export function ImageModelPicker({
           </dl>
         </div>
       ) : (
-        <p className="skill-description" role="status">正在读取模型信息…</p>
+        <p className="skill-description" role="status">
+          {catalogError ? '模型列表读取失败，请重试。' : '正在读取模型信息…'}
+        </p>
       )}
-      {catalogError && <p className="form-error" role="alert">模型列表读取失败：{catalogError}</p>}
+      {catalogError && (
+        <div className="image-model-download">
+          <p className="form-error" role="alert">模型列表读取失败：{catalogError}</p>
+          <div className="component-gate-actions">
+            <button
+              className="button button-secondary"
+              type="button"
+              disabled={disabled}
+              onClick={reloadCatalog}
+            >
+              <RotateCcw size={16} aria-hidden="true" />
+              重试模型列表
+            </button>
+          </div>
+        </div>
+      )}
 
       {currentState?.status === 'ready' ? (
         <div className="component-ready image-model-ready" role="status">

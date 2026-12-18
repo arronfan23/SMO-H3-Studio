@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
+import { renderToString } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { ImageForm } from '../../src/renderer/ImageForm';
 import type { SmoApi } from '../../src/shared/ipc';
@@ -101,6 +102,13 @@ afterEach(() => {
 });
 
 describe('图像模型选择器', () => {
+  test('首个 passive effect 前显示状态读取中而不是读取失败', () => {
+    const html = renderToString(<ImageForm />);
+
+    expect(html).toContain('正在读取模型状态…');
+    expect(html).not.toContain('无法读取模型状态');
+  });
+
   test('点击才安装所选模型，未自定义步数时切换模型采用推荐值并保留提示词', async () => {
     const installGate = deferred<ImageModelState>();
     smo.imageModels.getState.mockImplementation(async (modelId: ImageModelId) =>
@@ -197,6 +205,82 @@ describe('图像模型选择器', () => {
       expect(smo.imageModels.getState.mock.calls.length).toBeGreaterThan(readsBeforeCancel),
     );
     expect(await screen.findByRole('button', { name: '下载并安装' })).toBeInTheDocument();
+  });
+
+  test('旧 poll 挂起时取消回读仍 installing 也会继续轮询到 missing', async () => {
+    vi.useFakeTimers();
+    const installing = modelState('qwen-image-2.1', {
+      status: 'installing',
+      downloadedBytes: 512,
+      totalBytes: 1024,
+      currentFile: 'qwen-image.safetensors',
+      active: true,
+    });
+    const oldPoll = deferred<ImageModelState>();
+    let currentState = installing;
+    smo.imageModels.getState
+      .mockResolvedValueOnce(installing)
+      .mockReturnValueOnce(oldPoll.promise)
+      .mockResolvedValueOnce(installing)
+      .mockImplementation(async () => currentState);
+    const view = render(<ImageForm />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(smo.imageModels.getState).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole('button', { name: '取消下载' }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(smo.imageModels.cancel).toHaveBeenCalledWith('qwen-image-2.1');
+    expect(smo.imageModels.getState).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      oldPoll.resolve(installing);
+      await oldPoll.promise;
+    });
+    currentState = modelState('qwen-image-2.1', {
+      status: 'missing',
+      downloadedBytes: 0,
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+
+    expect(smo.imageModels.getState).toHaveBeenCalledTimes(4);
+    expect(screen.getByRole('button', { name: '下载并安装' })).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(smo.imageModels.getState).toHaveBeenCalledTimes(4);
+
+    view.unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(smo.imageModels.getState).toHaveBeenCalledTimes(4);
+  });
+
+  test('模型列表首次失败后可通过独立重试恢复选择器', async () => {
+    smo.imageModels.list
+      .mockRejectedValueOnce(new Error('模型目录暂不可用'))
+      .mockResolvedValueOnce(definitions);
+    render(<ImageForm />);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('模型目录暂不可用');
+    expect(screen.getByLabelText('当前模型')).toBeDisabled();
+    const retry = await screen.findByRole('button', { name: '重试模型列表' });
+    expect(screen.queryByText('正在读取模型信息…')).not.toBeInTheDocument();
+
+    fireEvent.click(retry);
+    expect(await screen.findByRole('option', { name: 'Anima Turbo' })).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByLabelText('当前模型')).toBeEnabled());
+    expect(smo.imageModels.list).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText('模型目录暂不可用')).not.toBeInTheDocument();
   });
 
   test('失败状态显示 alert，并通过下载按钮显式重试安装', async () => {

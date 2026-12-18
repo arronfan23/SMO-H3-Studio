@@ -129,6 +129,7 @@ export function ImageForm({
     install: installImageModel,
     cancel: cancelImageModel,
     retry: retryImageModel,
+    reloadCatalog: reloadImageModelCatalog,
   } = useImageModelCatalog(modelId, interactionActive, submitting || busy);
   const currentImageModel = imageModels.find((model) => model.id === modelId) ?? null;
   const currentModelReady =
@@ -385,6 +386,7 @@ export function ImageForm({
           install={installImageModel}
           cancel={cancelImageModel}
           retry={retryImageModel}
+          reloadCatalog={reloadImageModelCatalog}
         />
         <div
           className="tab-list"
