@@ -8,7 +8,7 @@ import { errorMessage } from './ui';
 
 const POLL_INTERVAL_MS = 750;
 
-type EnvironmentOperation = 'detect' | 'start' | 'retry';
+type EnvironmentOperation = 'detect' | 'start' | 'retry' | 'import';
 
 export function isCancellationError(error: unknown): boolean {
   if (
@@ -67,7 +67,7 @@ export function useEnvironment() {
   const execute = useCallback(
     async (
       operation: EnvironmentOperation,
-      action: () => Promise<EnvironmentState>,
+      action: () => Promise<EnvironmentState | null>,
     ): Promise<boolean> => {
       if (operationRef.current !== null || stateRef.current?.active) return false;
 
@@ -81,7 +81,7 @@ export function useEnvironment() {
       }
       try {
         const next = await action();
-        if (generation === generationRef.current) applyState(next);
+        if (next !== null && generation === generationRef.current) applyState(next);
         return true;
       } catch (caught) {
         if (
@@ -124,6 +124,18 @@ export function useEnvironment() {
           installRoot: installRootRef.current,
         }),
       ),
+    [execute],
+  );
+  const importExisting = useCallback(
+    () =>
+      execute('import', async () => {
+        const runtimeRoot = await window.smo.environment.selectExistingRoot();
+        if (runtimeRoot === null) return null;
+        return window.smo.environment.importExisting({
+          runtimeRoot,
+          profileId: profileRef.current,
+        });
+      }),
     [execute],
   );
   const cancel = useCallback(
@@ -271,6 +283,7 @@ export function useEnvironment() {
     detect,
     start,
     retry,
+    importExisting,
     cancel,
   };
 }

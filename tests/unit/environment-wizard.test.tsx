@@ -120,6 +120,8 @@ function createSmoMock() {
       retry: vi.fn(),
       cancel: vi.fn(),
       validate: vi.fn(),
+      selectExistingRoot: vi.fn(),
+      importExisting: vi.fn(),
     },
     hardware: { detect: vi.fn(), recommend: vi.fn(), reset: vi.fn(), apply: vi.fn() },
     works: { list: vi.fn(), delete: vi.fn() },
@@ -149,7 +151,10 @@ async function renderDetectedWizard(
 }
 
 async function expectStudio(): Promise<void> {
-  expect(await screen.findByRole('button', { name: '新建数字模特' })).toBeInTheDocument();
+  expect(
+    await screen.findByRole('tab', { name: '文生视频', selected: true }),
+  ).toBeInTheDocument();
+  expect(document.getElementById('text-mode-panel')).toBeVisible();
   expect(screen.getByRole('navigation', { name: '主导航' })).toBeInTheDocument();
 }
 
@@ -164,6 +169,8 @@ beforeEach(() => {
   );
   smo.comfy.health.mockResolvedValue({ system: {}, devices: [] });
   smo.environment.validate.mockResolvedValue(readyState(true));
+  smo.environment.selectExistingRoot.mockResolvedValue(null);
+  smo.environment.importExisting.mockResolvedValue(readyState(true));
   smo.window.isMaximized.mockResolvedValue(false);
   smo.window.toggleMaximize.mockResolvedValue(false);
 });
@@ -305,6 +312,92 @@ describe('first-launch environment wizard', () => {
     expect(smo.environment.start).not.toHaveBeenCalled();
   });
 
+  test('imports an existing environment with the current profile and enters the studio', async () => {
+    await renderDetectedWizard();
+    smo.environment.selectExistingRoot.mockResolvedValue('D:\\H3\\Runtime');
+    fireEvent.change(screen.getByLabelText('安装目录'), { target: { value: '' } });
+
+    const importButton = screen.getByRole('button', { name: '使用已有环境' });
+    fireEvent.click(importButton);
+    fireEvent.click(importButton);
+
+    await expectStudio();
+    expect(smo.environment.selectExistingRoot).toHaveBeenCalledTimes(1);
+    expect(smo.environment.importExisting).toHaveBeenCalledTimes(1);
+    expect(smo.environment.importExisting).toHaveBeenCalledWith({
+      runtimeRoot: 'D:\\H3\\Runtime',
+      profileId: 'balanced-16gb',
+    });
+    expect(smo.environment.start).not.toHaveBeenCalled();
+    expect(smo.environment.retry).not.toHaveBeenCalled();
+  });
+
+  test('silently ignores cancelling the existing environment directory picker', async () => {
+    await renderDetectedWizard();
+    fireEvent.change(screen.getByLabelText('安装目录'), {
+      target: { value: 'E:\\Keep Existing Input' },
+    });
+    fireEvent.change(screen.getByLabelText('性能档位'), {
+      target: { value: 'conservative' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '使用已有环境' }));
+
+    await waitFor(() => expect(smo.environment.selectExistingRoot).toHaveBeenCalledTimes(1));
+    await waitFor(() => (
+      expect(screen.getByRole('button', { name: '使用已有环境' })).toBeEnabled()
+    ));
+    expect(smo.environment.importExisting).not.toHaveBeenCalled();
+    expect(smo.environment.start).not.toHaveBeenCalled();
+    expect(smo.environment.retry).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '首次环境配置' })).toBeInTheDocument();
+    expect(screen.getByText(hardware.gpu)).toBeInTheDocument();
+    expect(screen.getByLabelText('安装目录')).toHaveValue('E:\\Keep Existing Input');
+    expect(screen.getByLabelText('性能档位')).toHaveValue('conservative');
+  });
+
+  test('displays an existing environment import rejection', async () => {
+    await renderDetectedWizard();
+    smo.environment.selectExistingRoot.mockResolvedValue('D:\\H3\\Runtime');
+    smo.environment.importExisting.mockRejectedValue(new Error('已有环境校验失败'));
+
+    fireEvent.click(screen.getByRole('button', { name: '使用已有环境' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('已有环境校验失败');
+    expect(smo.environment.start).not.toHaveBeenCalled();
+    expect(smo.environment.retry).not.toHaveBeenCalled();
+  });
+
+  test('disables existing environment import while busy', async () => {
+    smo.environment.getState.mockResolvedValue(environmentState({
+      active: true,
+      stage: 'verify',
+    }));
+    render(<App />);
+
+    const importButton = await screen.findByRole('button', { name: '使用已有环境' });
+    expect(importButton).toBeDisabled();
+  });
+
+  test('requires detected compatible hardware even when installation can be retried', async () => {
+    smo.environment.getState.mockResolvedValue(environmentState({
+      config: { ...readyConfig, status: 'failed' },
+      hardware: null,
+      selection: null,
+    }));
+    smo.environment.detect.mockResolvedValue(environmentState({
+      config: { ...readyConfig, status: 'failed' },
+      hardware: null,
+      selection: null,
+    }));
+    render(<App />);
+
+    const importButton = await screen.findByRole('button', { name: '使用已有环境' });
+    expect(importButton).toBeDisabled();
+    expect(screen.getByRole('button', { name: '重试安装' })).toBeEnabled();
+  });
+
   test('cancels an active installation and synchronizes the returned state', async () => {
     smo.environment.getState.mockResolvedValue(environmentState({
       active: true,
@@ -395,6 +488,18 @@ describe('first-launch environment wizard', () => {
     expect(progress).not.toHaveAttribute('value');
     expect(progress).toHaveClass('environment-progress-indeterminate');
     expect(screen.getByText('正在检测硬件，暂未开始下载')).toBeInTheDocument();
+  });
+
+  test('uses generic preparation copy for active work without a progress total', async () => {
+    smo.environment.getState.mockResolvedValue(environmentState({
+      active: true,
+      stage: 'verify',
+      progress: { downloadedBytes: 0, totalBytes: 0 },
+    }));
+    render(<App />);
+
+    expect(await screen.findByText('正在准备环境配置…')).toBeInTheDocument();
+    expect(screen.queryByText('正在获取下载信息…')).not.toBeInTheDocument();
   });
 
   test('shows an idle selection prompt instead of a download wait before start', async () => {
@@ -597,14 +702,19 @@ describe('ready environment entry', () => {
       },
     ]);
     render(<App />);
-    const input = await screen.findByLabelText('原始文字');
+    await screen.findByRole('tab', { name: '文生视频', selected: true });
+    const textModePanel = document.getElementById('text-mode-panel')!;
+    const input = within(textModePanel).getByLabelText('原始文字');
     fireEvent.change(input, { target: { value: '环境检查后仍保留草稿' } });
 
     for (const name of ['数字模特', '我的作品', '设置']) {
       fireEvent.click(screen.getByRole('button', { name }));
-      fireEvent.click(screen.getByRole('button', { name: '视频', exact: true }));
+      fireEvent.click(within(screen.getByRole('navigation', { name: '主导航' })).getByRole(
+        'button',
+        { name: '视频', exact: true },
+      ));
       expect(document.getElementById('video-main-panel')).toBeVisible();
-      expect(screen.getByLabelText('原始文字')).toHaveValue('环境检查后仍保留草稿');
+      expect(within(textModePanel).getByLabelText('原始文字')).toHaveValue('环境检查后仍保留草稿');
     }
   });
 });

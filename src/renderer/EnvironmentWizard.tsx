@@ -1,4 +1,4 @@
-import { Play, RotateCcw, Search, XCircle } from 'lucide-react';
+import { FolderOpen, Play, RotateCcw, Search, XCircle } from 'lucide-react';
 import type {
   EnvironmentProfile,
   EnvironmentStage,
@@ -56,6 +56,7 @@ export function EnvironmentWizard({ environment }: EnvironmentWizardProps) {
     detect,
     start,
     retry,
+    importExisting,
     cancel,
   } = environment;
   const hardware = state?.hardware ?? null;
@@ -86,6 +87,8 @@ export function EnvironmentWizard({ environment }: EnvironmentWizardProps) {
     !busy &&
     installRoot.trim().length > 0 &&
     (shouldRetry || (hardware !== null && isEnvironmentProfileAllowed(profile, hardware)));
+  const canImport =
+    !busy && hardware !== null && isEnvironmentProfileAllowed(profile, hardware);
 
   return (
     <div className="app-frame">
@@ -191,6 +194,15 @@ export function EnvironmentWizard({ environment }: EnvironmentWizardProps) {
                   >
                     {shouldRetry ? <RotateCcw size={17} aria-hidden="true" /> : <Play size={17} aria-hidden="true" />}
                     <span>{shouldRetry ? '重试安装' : '开始安装'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    disabled={!canImport}
+                    onClick={() => void importExisting()}
+                  >
+                    <FolderOpen size={17} aria-hidden="true" />
+                    <span>使用已有环境</span>
                   </button>
                   <button
                     type="button"
