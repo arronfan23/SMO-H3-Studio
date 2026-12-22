@@ -18,6 +18,7 @@ import {
 } from '../shared/resolution';
 import { ImageModelPicker, useImageModelCatalog } from './ImageModelPicker';
 import { JobStatus } from './JobStatus';
+import { PromptTemplatePicker } from './PromptTemplatePicker';
 import { ReferenceImagePicker } from './ReferenceImagePicker';
 import { StepNumberField } from './StepNumberField';
 import { GenerationResultPreview } from './GenerationResultPreview';
@@ -360,6 +361,14 @@ export function ImageForm({
     setSteps(value);
   };
 
+  const applyPromptTemplate = (templatePrompt: string): void => {
+    if (imageMode === 'text') {
+      setTextPrompt(templatePrompt);
+    } else {
+      setReferencePrompt(templatePrompt);
+    }
+  };
+
   return (
     <section className="image-workspace" aria-label="图像制作">
       <StudioWorkspace
@@ -445,6 +454,11 @@ export function ImageForm({
                 setReferencePrompt(event.target.value);
               }
             }}
+          />
+          <PromptTemplatePicker
+            prompt={prompt}
+            active={interactionActive}
+            onApply={applyPromptTemplate}
           />
         </div>
 

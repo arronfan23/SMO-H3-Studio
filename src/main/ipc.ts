@@ -13,6 +13,7 @@ import type { Store } from './store';
 import type { MediaComponentService } from './media-components';
 import type { ImageModelService } from './image-model-service';
 import type { MediaAssetService } from './media-assets';
+import type { PromptTemplateStore } from './prompt-templates';
 import {
   createIpcSchema,
   IPC_CHANNELS,
@@ -66,6 +67,7 @@ export interface IpcServices {
   };
   components: Pick<MediaComponentService, 'getState' | 'restore' | 'install' | 'cancel'>;
   imageModels: Pick<ImageModelService, 'list' | 'getState' | 'install' | 'cancel'>;
+  promptTemplates: PromptTemplateStore;
   llm: Pick<LlmService, 'listModels' | 'testModel'>;
   skills: Pick<SkillsService, 'polish'>;
   llmConfig: LlmConfigStore;
@@ -188,6 +190,13 @@ async function dispatch(
       return services.imageModels.install(request.payload.modelId);
     case 'imageModels:cancel':
       services.imageModels.cancel(request.payload.modelId);
+      return undefined;
+    case 'promptTemplates:list':
+      return services.promptTemplates.list();
+    case 'promptTemplates:save':
+      return services.promptTemplates.save(request.payload);
+    case 'promptTemplates:delete':
+      await services.promptTemplates.delete(request.payload.id);
       return undefined;
     case 'files:selectImage':
       return services.files.selectImage();

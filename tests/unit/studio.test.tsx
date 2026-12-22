@@ -144,6 +144,7 @@ function createSmoMock() {
       install: vi.fn(),
       cancel: vi.fn(),
     },
+    promptTemplates: { list: vi.fn(), save: vi.fn(), delete: vi.fn() },
     recordings: { save: vi.fn(), discard: vi.fn() },
     files: {
       selectImage: vi.fn(),
@@ -321,6 +322,9 @@ beforeEach(() => {
     active: false,
   }));
   smo.imageModels.cancel.mockResolvedValue(undefined);
+  smo.promptTemplates.list.mockResolvedValue([]);
+  smo.promptTemplates.save.mockRejectedValue(new Error('Unexpected prompt template save'));
+  smo.promptTemplates.delete.mockRejectedValue(new Error('Unexpected prompt template delete'));
   smo.llm.getProfile.mockResolvedValue(null);
   smo.llm.saveProfile.mockResolvedValue(undefined);
   smo.llm.polish.mockRejectedValue(new Error('Unexpected polish'));

@@ -47,6 +47,7 @@ const smo = {
     install: vi.fn(),
     cancel: vi.fn(),
   },
+  promptTemplates: { list: vi.fn(), save: vi.fn(), delete: vi.fn() },
   jobs: { start: vi.fn(), getState: vi.fn(), cancel: vi.fn() },
   files: {
     selectImage: vi.fn(),
@@ -82,6 +83,9 @@ beforeEach(() => {
     modelState(modelId),
   );
   smo.imageModels.cancel.mockResolvedValue(undefined);
+  smo.promptTemplates.list.mockResolvedValue([]);
+  smo.promptTemplates.save.mockRejectedValue(new Error('Unexpected prompt template save'));
+  smo.promptTemplates.delete.mockRejectedValue(new Error('Unexpected prompt template delete'));
   smo.jobs.start.mockResolvedValue({ id: 'image-job-1' });
   smo.jobs.getState.mockResolvedValue({ activeId: null });
   smo.jobs.cancel.mockResolvedValue(undefined);

@@ -44,6 +44,13 @@ const api: SmoApi = {
       await ipcRenderer.invoke('imageModels:cancel', { modelId });
     },
   },
+  promptTemplates: {
+    list: () => ipcRenderer.invoke('promptTemplates:list', {}),
+    save: (input) => ipcRenderer.invoke('promptTemplates:save', input),
+    delete: async (id) => {
+      await ipcRenderer.invoke('promptTemplates:delete', { id });
+    },
+  },
   files: {
     selectImage: () => ipcRenderer.invoke('files:selectImage', {}),
     selectAudio: () => ipcRenderer.invoke('files:selectAudio', {}),

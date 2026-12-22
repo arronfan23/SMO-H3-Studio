@@ -1486,6 +1486,39 @@ body[data-window-maximized='true'] .window-resize-handle {
   gap: 8px;
 }
 
+.prompt-template-picker {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+
+.prompt-template-row {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: 8px;
+}
+
+.prompt-template-input {
+  flex: 1 1 160px;
+  width: auto;
+  min-width: 0;
+  height: 36px;
+  padding: 7px 9px;
+  line-height: 1.5;
+  background: #ffffff;
+  border: 1px solid #cbd5cd;
+  border-radius: var(--radius-control);
+}
+
+.prompt-template-picker .prompt-template-delete {
+  color: #9e3028;
+}
+
+.prompt-template-error {
+  margin: 0;
+}
+
 .button {
   display: inline-flex;
   align-items: center;
@@ -1502,6 +1535,13 @@ body[data-window-maximized='true'] .window-resize-handle {
   overflow-wrap: anywhere;
   border: 1px solid transparent;
   border-radius: var(--radius-control);
+}
+
+.prompt-template-picker .button {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 7px 10px;
+  font-size: 12px;
 }
 
 .button:not(:disabled):active {

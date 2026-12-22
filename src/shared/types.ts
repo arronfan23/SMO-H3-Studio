@@ -1,5 +1,25 @@
 import type { ImageModelId } from './image-models';
 
+export type PromptTemplateCategory =
+  | 'portrait'
+  | 'product'
+  | 'anime-portrait'
+  | 'layout'
+  | 'custom';
+
+export interface PromptTemplate {
+  id: string;
+  name: string;
+  prompt: string;
+  category: PromptTemplateCategory;
+  builtIn: boolean;
+}
+
+export interface PromptTemplateInput {
+  name: string;
+  prompt: string;
+}
+
 export type VideoMode = 'text' | 'audio';
 export type WorkMode = VideoMode | 'speech' | 'image';
 export type AudioOutputFormat = 'wav' | 'mp3' | 'flac' | 'm4a';

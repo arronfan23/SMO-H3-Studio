@@ -36,6 +36,8 @@ import type {
   MediaAsset,
   MediaAssetImportResult,
   MediaAssetKind,
+  PromptTemplate,
+  PromptTemplateInput,
   Work,
 } from './types';
 import type {
@@ -85,6 +87,9 @@ export const IPC_CHANNELS = [
   'imageModels:getState',
   'imageModels:install',
   'imageModels:cancel',
+  'promptTemplates:list',
+  'promptTemplates:save',
+  'promptTemplates:delete',
   'files:selectImage',
   'files:selectAudio',
   'files:authorizeDroppedImage',
@@ -347,6 +352,12 @@ const componentRequestSchema = z.object({ id: componentIdSchema }).strict();
 const imageModelRequestSchema = z
   .object({ modelId: z.enum(IMAGE_MODEL_IDS) })
   .strict() satisfies z.ZodType<{ modelId: ImageModelId }>;
+const promptTemplateSaveSchema = z
+  .object({
+    name: z.string().trim().min(1).max(80),
+    prompt: z.string().trim().min(1).max(8000),
+  })
+  .strict() satisfies z.ZodType<PromptTemplateInput>;
 
 const llmProfileInputSchema = z
   .object({
@@ -494,6 +505,12 @@ export function createIpcSchema() {
     requestSchema('imageModels:getState', imageModelRequestSchema),
     requestSchema('imageModels:install', imageModelRequestSchema),
     requestSchema('imageModels:cancel', imageModelRequestSchema),
+    requestSchema('promptTemplates:list', emptyPayload),
+    requestSchema('promptTemplates:save', promptTemplateSaveSchema),
+    requestSchema(
+      'promptTemplates:delete',
+      z.object({ id: nonEmptyString }).strict(),
+    ),
     requestSchema('files:selectImage', emptyPayload),
     requestSchema('files:selectAudio', emptyPayload),
     requestSchema(
@@ -674,6 +691,11 @@ export interface SmoApi {
     getState(modelId: ImageModelId): Promise<ImageModelState>;
     install(modelId: ImageModelId): Promise<ImageModelState>;
     cancel(modelId: ImageModelId): Promise<void>;
+  };
+  readonly promptTemplates: {
+    list(): Promise<PromptTemplate[]>;
+    save(input: IpcPayload<'promptTemplates:save'>): Promise<PromptTemplate>;
+    delete(id: string): Promise<void>;
   };
 
   readonly files: {

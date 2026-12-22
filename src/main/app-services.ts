@@ -42,6 +42,7 @@ import { defaultWorkflowsDirectory } from './paths';
 import { JobCoordinator, type JobEventErrorHandler } from './jobs';
 import { LlmService } from './llm';
 import { FileLlmConfigStore } from './llm-config';
+import { FilePromptTemplateStore } from './prompt-templates';
 import { FileSanmaoConfigStore } from './sanmao-config';
 import { SanmaoConversationStore } from './sanmao-conversations';
 import { SanmaoAttachmentService } from './sanmao-attachments';
@@ -70,6 +71,7 @@ export interface AppServices extends IpcServices {
   assets: MediaAssetService;
   store: Store;
   llmConfig: FileLlmConfigStore;
+  promptTemplates: FilePromptTemplateStore;
   llm: LlmService;
   skills: SkillsService;
   comfy: ComfyClient;
@@ -636,6 +638,9 @@ export async function createAppServices(
       dataDirectory,
     });
     const llmConfig = new FileLlmConfigStore(join(dataDirectory, 'llm-config.json'));
+    const promptTemplates = new FilePromptTemplateStore(
+      join(dataDirectory, 'prompt-templates.json'),
+    );
     const llm = new LlmService();
     const sanmaoConfig = new FileSanmaoConfigStore(
       join(dataDirectory, 'sanmao-config.json'),
@@ -973,6 +978,7 @@ export async function createAppServices(
       llm,
       skills: new SkillsService(llm),
       llmConfig,
+      promptTemplates,
       sanmao,
       sanmaoConfig,
       assets,

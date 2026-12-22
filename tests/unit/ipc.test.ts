@@ -23,6 +23,7 @@ import { JobCoordinator } from '../../src/main/jobs';
 import { LlmService } from '../../src/main/llm';
 import { MediaAssetService } from '../../src/main/media-assets';
 import { FileLlmConfigStore } from '../../src/main/llm-config';
+import { FilePromptTemplateStore } from '../../src/main/prompt-templates';
 import { FileSanmaoConfigStore } from '../../src/main/sanmao-config';
 import { SanmaoService } from '../../src/main/sanmao-service';
 import { SkillsService } from '../../src/main/skills';
@@ -42,6 +43,7 @@ import type {
   ImageGenerationRequest,
   MediaAsset,
   MediaAssetImportResult,
+  PromptTemplate,
   SpeechGenerationRequest,
   Work,
 } from '../../src/shared/types';
@@ -216,6 +218,9 @@ async function createHarness(overrides: Partial<IpcServices> = {}) {
     join(directory, 'sanmao-config.json'),
     cipher,
   );
+  const promptTemplates = new FilePromptTemplateStore(
+    join(directory, 'prompt-templates.json'),
+  );
   const sanmao = new SanmaoService({
     store: sanmaoConfig,
     queryImpl: async function* () {
@@ -282,6 +287,7 @@ async function createHarness(overrides: Partial<IpcServices> = {}) {
       },
     },
     llmConfig,
+    promptTemplates,
     sanmao,
     sanmaoConfig,
     store,
@@ -371,6 +377,50 @@ describe('IPC input schema', () => {
     expect(() =>
       schema.parse({ channel: 'shell:exec', payload: { command: 'dir' } }),
     ).toThrow();
+  });
+
+  test('accepts strict prompt template requests', () => {
+    const schema = createIpcSchema();
+
+    expect(schema.parse({ channel: 'promptTemplates:list', payload: {} })).toEqual({
+      channel: 'promptTemplates:list',
+      payload: {},
+    });
+    expect(schema.parse({
+      channel: 'promptTemplates:save',
+      payload: { name: '  雪地人像  ', prompt: '  白发女性，雪地  ' },
+    })).toEqual({
+      channel: 'promptTemplates:save',
+      payload: { name: '雪地人像', prompt: '白发女性，雪地' },
+    });
+    expect(schema.parse({
+      channel: 'promptTemplates:delete',
+      payload: { id: 'custom-id' },
+    })).toEqual({
+      channel: 'promptTemplates:delete',
+      payload: { id: 'custom-id' },
+    });
+  });
+
+  test.each([
+    { channel: 'promptTemplates:list', payload: { extra: true } },
+    { channel: 'promptTemplates:save', payload: { name: '缺少提示词' } },
+    { channel: 'promptTemplates:save', payload: { prompt: '缺少名称' } },
+    { channel: 'promptTemplates:save', payload: { name: ' ', prompt: '有效' } },
+    { channel: 'promptTemplates:save', payload: { name: '名'.repeat(81), prompt: '有效' } },
+    { channel: 'promptTemplates:save', payload: { name: '有效', prompt: ' ' } },
+    { channel: 'promptTemplates:save', payload: { name: '有效', prompt: '词'.repeat(8001) } },
+    {
+      channel: 'promptTemplates:save',
+      payload: { name: '有效', prompt: '有效', path: 'G:\\injected.json' },
+    },
+    { channel: 'promptTemplates:delete', payload: { id: ' ' } },
+    {
+      channel: 'promptTemplates:delete',
+      payload: { id: 'custom-id', path: 'G:\\injected.json' },
+    },
+  ])('rejects invalid prompt template input: %j', (request) => {
+    expect(() => createIpcSchema().parse(request)).toThrow();
   });
 
   test('rejects audio generation without an audio path', () => {
@@ -1861,6 +1911,38 @@ describe('main-process IPC handlers', () => {
     await expect(readFile(avatar.photoPath)).rejects.toThrow();
   });
 
+  test('lists, saves, and deletes prompt templates through the real store', async () => {
+    const harness = await createHarness();
+
+    const builtIns = await harness.invoke('promptTemplates:list') as PromptTemplate[];
+    expect(builtIns.map((item) => item.id)).toEqual(expect.arrayContaining([
+      'portrait',
+      'product',
+      'anime-portrait',
+      'layout',
+    ]));
+    const custom = await harness.invoke('promptTemplates:save', {
+      name: '  IPC 模板  ',
+      prompt: '  只保存提示词，不保存路径  ',
+    }) as PromptTemplate;
+    expect(custom).toMatchObject({
+      name: 'IPC 模板',
+      prompt: '只保存提示词，不保存路径',
+      category: 'custom',
+      builtIn: false,
+    });
+    expect(await harness.invoke('promptTemplates:list')).toEqual(
+      expect.arrayContaining([custom]),
+    );
+    await expect(harness.invoke('promptTemplates:delete', { id: custom.id }))
+      .resolves.toBeUndefined();
+    expect(await harness.invoke('promptTemplates:list')).not.toEqual(
+      expect.arrayContaining([custom]),
+    );
+    await expect(harness.invoke('promptTemplates:delete', { id: 'portrait' }))
+      .rejects.toThrow(/cannot delete/i);
+  });
+
   test('imports, lists, renames, and deletes managed assets with per-file errors', async () => {
     const harness = await createHarness();
     const goodPath = join(harness.directory, 'good.png');
@@ -2600,6 +2682,7 @@ describe('preload API', () => {
       'imageModels',
       'jobs',
       'llm',
+      'promptTemplates',
       'recordings',
       'sanmao',
       'speech',
@@ -2635,6 +2718,7 @@ describe('preload API', () => {
       'install',
       'list',
     ]);
+    expect(Object.keys(api.promptTemplates).sort()).toEqual(['delete', 'list', 'save']);
     expect(Object.keys(api.environment).sort()).toEqual([
       'cancel',
       'detect',
@@ -2740,6 +2824,24 @@ describe('preload API', () => {
       channel: 'jobs:start',
       payload: imageGenerationRequest,
       call: (smo: SmoApi) => smo.jobs.start(imageGenerationRequest),
+    },
+    {
+      channel: 'promptTemplates:list',
+      payload: {},
+      call: (smo: SmoApi) => smo.promptTemplates.list(),
+    },
+    {
+      channel: 'promptTemplates:save',
+      payload: { name: '我的模板', prompt: '当前提示词' },
+      call: (smo: SmoApi) => smo.promptTemplates.save({
+        name: '我的模板',
+        prompt: '当前提示词',
+      }),
+    },
+    {
+      channel: 'promptTemplates:delete',
+      payload: { id: 'custom-id' },
+      call: (smo: SmoApi) => smo.promptTemplates.delete('custom-id'),
     },
     {
       channel: 'speech:getCapabilities',

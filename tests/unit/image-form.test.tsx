@@ -11,7 +11,7 @@ import {
   type ImageModelId,
   type ImageModelState,
 } from '../../src/shared/image-models';
-import type { Avatar } from '../../src/shared/types';
+import type { Avatar, PromptTemplate } from '../../src/shared/types';
 
 const avatar: Avatar = {
   id: 'avatar-1',
@@ -19,6 +19,37 @@ const avatar: Avatar = {
   photoPath: 'G:\\SMO-H3-Data\\avatars\\avatar-1.png',
   createdAt: '2026-11-10T08:00:00.000Z',
 };
+
+const imagePromptTemplates: PromptTemplate[] = [
+  {
+    id: 'portrait',
+    name: '人像特写',
+    prompt: '自然光人像，主体居中，柔和背景虚化，细腻皮肤质感，真实镜头感',
+    category: 'portrait',
+    builtIn: true,
+  },
+  {
+    id: 'product',
+    name: '产品主图',
+    prompt: '简洁背景的产品商业摄影，主体完整，材质清晰，柔和棚拍光，构图留白',
+    category: 'product',
+    builtIn: true,
+  },
+  {
+    id: 'anime-portrait',
+    name: '动漫人像',
+    prompt: '精致的动漫人物半身像，清晰线稿，柔和赛璐璐上色，角色表情自然，背景简洁',
+    category: 'anime-portrait',
+    builtIn: true,
+  },
+  {
+    id: 'layout',
+    name: '海报构图',
+    prompt: '清晰的版式层级，主体突出，标题与辅助文字区域留白，网格对齐，适合后期排版',
+    category: 'layout',
+    builtIn: true,
+  },
+];
 
 function componentState(
   id: MediaComponentId,
@@ -72,6 +103,7 @@ const smo = {
     cancel: vi.fn(),
   },
   jobs: { start: vi.fn(), getState: vi.fn(), cancel: vi.fn() },
+  promptTemplates: { list: vi.fn(), save: vi.fn(), delete: vi.fn() },
   files: {
     selectAudio: vi.fn(),
     authorizeDroppedAudio: vi.fn(),
@@ -155,6 +187,17 @@ beforeEach(() => {
   smo.jobs.start.mockResolvedValue({ id: 'image-job-1' });
   smo.jobs.getState.mockResolvedValue({ activeId: null });
   smo.jobs.cancel.mockResolvedValue(undefined);
+  smo.promptTemplates.list.mockImplementation(async () =>
+    imagePromptTemplates.map((template) => ({ ...template })),
+  );
+  smo.promptTemplates.save.mockImplementation(async ({ name, prompt }) => ({
+    id: 'image-custom-template',
+    name,
+    prompt,
+    category: 'custom',
+    builtIn: false,
+  }));
+  smo.promptTemplates.delete.mockResolvedValue(undefined);
   smo.files.selectAudio.mockResolvedValue(null);
   smo.files.authorizeDroppedAudio.mockImplementation(
     async (file: { name: string }) => `G:\\dropped\\${file.name}`,
@@ -295,6 +338,62 @@ describe('图像工作区', () => {
 
     fireEvent.click(panel.getByRole('tab', { name: '参考生图' }));
     expect(panel.getByLabelText('图像提示词')).toHaveValue('参考模式提示词 B');
+  });
+
+  test('应用模板只替换当前参考提示词并保留模型、参数、参考图和文字草稿', async () => {
+    const { panel } = await renderImage();
+    await waitForImageReady();
+    const referencePath = 'G:\\refs\\template-reference.png';
+
+    fireEvent.change(panel.getByLabelText('图像提示词'), {
+      target: { value: '保留这段文字草稿' },
+    });
+    fireEvent.change(panel.getByLabelText('随机种子'), { target: { value: '456' } });
+    fireEvent.change(panel.getByLabelText('采样步数'), { target: { value: '37' } });
+    fireEvent.click(panel.getByRole('tab', { name: '参考生图' }));
+    await addReference(panel, referencePath);
+    await loadFirstReference(panel, 1344, 768);
+    fireEvent.change(panel.getByLabelText('图像提示词'), {
+      target: { value: '旧参考提示词' },
+    });
+
+    fireEvent.change(await panel.findByRole('combobox', { name: '选择模板' }), {
+      target: { value: 'anime-portrait' },
+    });
+    fireEvent.click(panel.getByRole('button', { name: '应用模板' }));
+
+    expect(panel.getByLabelText('图像提示词')).toHaveValue(
+      imagePromptTemplates.find((template) => template.id === 'anime-portrait')?.prompt,
+    );
+    expect(panel.getByRole('tab', { name: '参考生图' })).toHaveAttribute('aria-selected', 'true');
+    expect(panel.getByLabelText('当前模型')).toHaveValue('qwen-image-2.1');
+    expect(panel.getByLabelText('随机种子')).toHaveValue(456);
+    expect(panel.getByLabelText('采样步数')).toHaveValue(37);
+    expect(panel.getByText('template-reference.png')).toBeInTheDocument();
+    expect(smo.jobs.start).not.toHaveBeenCalled();
+
+    fireEvent.click(panel.getByRole('tab', { name: '文字生图' }));
+    expect(panel.getByLabelText('图像提示词')).toHaveValue('保留这段文字草稿');
+  });
+
+  test('保存模板读取当前提示词但不会启动生成', async () => {
+    const { panel } = await renderImage();
+    await waitForImageReady();
+    fireEvent.change(panel.getByLabelText('图像提示词'), {
+      target: { value: '  当前图像草稿  ' },
+    });
+
+    fireEvent.change(await panel.findByLabelText('模板名称'), {
+      target: { value: '  我的图像模板  ' },
+    });
+    fireEvent.click(panel.getByRole('button', { name: '保存当前提示词' }));
+
+    await waitFor(() => expect(smo.promptTemplates.save).toHaveBeenCalledWith({
+      name: '我的图像模板',
+      prompt: '当前图像草稿',
+    }));
+    expect(panel.getByLabelText('图像提示词')).toHaveValue('  当前图像草稿  ');
+    expect(smo.jobs.start).not.toHaveBeenCalled();
   });
 
   test('参考生图没有参考图时说明原因且不能提交', async () => {
