@@ -186,7 +186,7 @@ function createSmoMock() {
       validate: vi.fn(),
     },
     hardware: { detect: vi.fn(), recommend: vi.fn(), apply: vi.fn() },
-    works: { list: vi.fn(), delete: vi.fn(), rename: vi.fn() },
+    works: { list: vi.fn(), delete: vi.fn(), rename: vi.fn(), setFavorite: vi.fn(), reveal: vi.fn() },
   };
 }
 
@@ -264,6 +264,8 @@ beforeEach(() => {
   smo.recordings.discard.mockResolvedValue(undefined);
   smo.works.list.mockResolvedValue([]);
   smo.works.rename.mockRejectedValue(new Error('Unexpected work rename'));
+  smo.works.setFavorite.mockRejectedValue(new Error('Unexpected favorite update'));
+  smo.works.reveal.mockResolvedValue(undefined);
   smo.jobs.start.mockResolvedValue({ id: 'job-1' });
   smo.jobs.retry.mockRejectedValue(new Error('Unexpected retry'));
   smo.jobs.cancel.mockResolvedValue(undefined);
@@ -6122,6 +6124,103 @@ describe('settings page LLM configuration', () => {
 });
 
 describe('works page actions', () => {
+  test('图像作品支持收藏、取消收藏、收藏组合筛选和受控下载', async () => {
+    const favorite = createWork({
+      id: 'favorite-image',
+      avatarId: null,
+      mode: 'image',
+      status: 'done',
+      outputPath: 'G:\\SMO-H3-Data\\output\\SMO-Image\\favorite.png',
+      metadata: { favorite: true },
+    });
+    const plain = createWork({
+      id: 'plain-image',
+      avatarId: null,
+      mode: 'image',
+      status: 'done',
+      outputPath: 'G:\\SMO-H3-Data\\output\\SMO-Image\\plain.png',
+    });
+    smo.works.list.mockResolvedValue([favorite, plain]);
+    smo.works.setFavorite.mockImplementation(async (id: string, value: boolean) => {
+      const work = id === favorite.id ? favorite : plain;
+      return { ...work, metadata: { ...work.metadata, favorite: value } };
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: '我的作品' }));
+    const plainCard = (await screen.findByText(plain.id)).closest('article') as HTMLElement;
+
+    fireEvent.click(within(plainCard).getByRole('button', { name: '收藏' }));
+    expect(smo.works.setFavorite).toHaveBeenCalledWith(plain.id, true);
+    await within(plainCard).findByRole('button', { name: '取消收藏' });
+    const download = await within(plainCard).findByRole('link', { name: '下载' });
+    expect(download).toHaveAttribute('download', 'plain.png');
+    expect(download).toHaveAttribute('href', expect.stringMatching(/^smo-media:/));
+
+    fireEvent.click(screen.getByRole('button', { name: '只看收藏' }));
+    fireEvent.click(within(screen.getByRole('group', { name: '作品类型' })).getByRole('button', {
+      name: '图像',
+      exact: true,
+    }));
+    expect(screen.getByText(favorite.id)).toBeInTheDocument();
+    expect(screen.getByText(plain.id)).toBeInTheDocument();
+    const favoriteCard = screen.getByText(favorite.id).closest('article') as HTMLElement;
+    fireEvent.click(within(favoriteCard).getByRole('button', { name: '取消收藏' }));
+
+    expect(smo.works.setFavorite).toHaveBeenCalledWith(favorite.id, false);
+    await waitFor(() => expect(screen.queryByText(favorite.id)).not.toBeInTheDocument());
+    expect(screen.getByText(plain.id)).toBeInTheDocument();
+    expect(smo.jobs.start).not.toHaveBeenCalled();
+  });
+
+  test('从作品页跨页复用图像参数只回填制作台并保留其它草稿', async () => {
+    const work = createWork({
+      id: 'reuse-image',
+      avatarId: null,
+      mode: 'image',
+      status: 'done',
+      outputPath: 'G:\\SMO-H3-Data\\output\\SMO-Image\\reuse.png',
+      metadata: {
+        modelId: 'anima-turbo',
+        batchTotal: 3,
+        request: {
+          mode: 'image',
+          modelId: 'anima-turbo',
+          prompt: '跨页复用的完整提示词',
+          width: 1280,
+          height: 704,
+          steps: 37,
+          seed: 24680,
+          batchCount: 1,
+          seedMode: 'random',
+          referenceImagePaths: [],
+        },
+      },
+    });
+    smo.works.list.mockResolvedValue([work]);
+    render(<App />);
+    await waitFor(() => expect(textVideoField('原始文字')).toBeInTheDocument());
+    fireEvent.change(textVideoField('原始文字'), {
+      target: { value: '跨页后仍保留的视频草稿' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '我的作品' }));
+    const card = (await screen.findByText(work.id)).closest('article') as HTMLElement;
+
+    fireEvent.click(within(card).getByRole('button', { name: '复用参数' }));
+
+    const imagePanel = within(studioModePanel('图像'));
+    expect(studioModePanel('图像')).toBeVisible();
+    expect(imagePanel.getByLabelText('图像提示词')).toHaveValue('跨页复用的完整提示词');
+    expect(imagePanel.getByLabelText('随机种子')).toHaveValue(24680);
+    expect(imagePanel.getByRole('spinbutton', { name: '采样步数' })).toHaveValue(37);
+    expect(imagePanel.getByLabelText('生成数量')).toHaveValue(3);
+    expect(imagePanel.getByLabelText('种子方式')).toHaveValue('random');
+    expect(imagePanel.getByLabelText('分辨率')).toHaveValue('reuse');
+    expect(smo.jobs.start).not.toHaveBeenCalled();
+
+    fireEvent.click(studioModeButton('视频'));
+    expect(textVideoField('原始文字')).toHaveValue('跨页后仍保留的视频草稿');
+  });
+
   test('导入数字模特只出现在已完成的图像作品，并使用作品标题创建和选中', async () => {
     const outputPath = 'G:\\SMO-H3-Data\\output\\SMO-Image\\poster.png';
     const imported: Avatar = {
@@ -6312,9 +6411,7 @@ describe('works page actions', () => {
     fireEvent.click(screen.getByRole('button', { name: '打开目录' }));
 
     await waitFor(() =>
-      expect(smo.files.openFolder).toHaveBeenCalledWith(
-        'G:\\H3Selflift整合包\\ComfyUI\\output',
-      ),
+      expect(smo.works.reveal).toHaveBeenCalledWith({ id: 'done-work' }),
     );
   });
 

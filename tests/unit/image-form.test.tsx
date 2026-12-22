@@ -111,7 +111,7 @@ const smo = {
     authorizeDroppedImage: vi.fn(),
     mediaUrl: vi.fn(),
   },
-  works: { list: vi.fn() },
+  works: { list: vi.fn(), setFavorite: vi.fn(), reveal: vi.fn() },
 };
 
 async function renderImage(selectedAvatar: Avatar | null = null) {
@@ -210,6 +210,7 @@ beforeEach(() => {
     async (path: string) => `smo-media://media/${encodeURIComponent(path)}`,
   );
   smo.works.list.mockResolvedValue([]);
+  smo.works.reveal.mockResolvedValue(undefined);
 });
 
 afterEach(() => {
@@ -1235,6 +1236,130 @@ describe('图像工作区', () => {
     fireEvent.click(panel.getByRole('button', { name: '生成图像' }));
 
     expect(await panel.findByRole('alert')).toHaveTextContent(/生成数量.*1.*20.*整数/);
+    expect(smo.jobs.start).not.toHaveBeenCalled();
+  });
+
+  test('复用参考参数只回填并精确保留尺寸、批次和种子设置', async () => {
+    const parameters = {
+      modelId: 'qwen-image-2.1' as const,
+      prompt: '复用这张参考图的构图',
+      width: 1280,
+      height: 704,
+      steps: 37,
+      seed: 987654321,
+      seedMode: 'random' as const,
+      referenceImagePaths: ['G:\\refs\\reuse-first.png', 'G:\\refs\\reuse-second.png'],
+      batchCount: 4,
+    };
+    render(<ImageForm reuseIntent={{ token: 1, parameters }} />);
+
+    expect(await screen.findByText('reuse-first.png')).toBeInTheDocument();
+    expect(screen.getByText('reuse-second.png')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: '参考生图' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByLabelText('图像提示词')).toHaveValue(parameters.prompt);
+    expect(screen.getByLabelText('随机种子')).toHaveValue(parameters.seed);
+    expect(screen.getByRole('spinbutton', { name: '采样步数' })).toHaveValue(parameters.steps);
+    expect(screen.getByLabelText('生成数量')).toHaveValue(parameters.batchCount);
+    expect(screen.getByLabelText('种子方式')).toHaveValue(parameters.seedMode);
+    expect(screen.getByLabelText('分辨率')).toHaveValue('reuse');
+    expect(screen.getByLabelText('分辨率')).toHaveDisplayValue('1280 × 704 px（复用）');
+    expect(smo.jobs.start).not.toHaveBeenCalled();
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '生成图像' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: '生成图像' }));
+    await waitFor(() => expect(smo.jobs.start).toHaveBeenCalledWith({
+      mode: 'image',
+      modelId: parameters.modelId,
+      prompt: parameters.prompt,
+      width: 1280,
+      height: 704,
+      steps: 37,
+      seed: 987654321,
+      batchCount: 4,
+      seedMode: 'random',
+      referenceImagePaths: parameters.referenceImagePaths,
+    }));
+  });
+
+  test('复用的 steps 不被后续模型默认值覆盖，外部模型仍禁用参考 tab', async () => {
+    render(<ImageForm reuseIntent={{
+      token: 1,
+      parameters: {
+        modelId: 'anima-turbo',
+        prompt: '外部模型复用',
+        width: 1344,
+        height: 768,
+        steps: 39,
+        seed: 42,
+        seedMode: 'increment',
+        referenceImagePaths: [],
+        batchCount: 2,
+      },
+    }} />);
+
+    await waitFor(() => expect(screen.getByLabelText('当前模型')).toHaveValue('anima-turbo'));
+    expect(screen.getByRole('spinbutton', { name: '采样步数' })).toHaveValue(39);
+    expect(screen.getByRole('tab', { name: '参考生图' })).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText('当前模型'), { target: { value: 'krea2-turbo' } });
+    expect(screen.getByRole('spinbutton', { name: '采样步数' })).toHaveValue(39);
+    expect(smo.jobs.start).not.toHaveBeenCalled();
+  });
+
+  test('修改比例会清除复用尺寸 override，未涉及的另一模式草稿仍保留', async () => {
+    const view = render(<ImageForm />);
+    fireEvent.click(screen.getByRole('tab', { name: '参考生图' }));
+    fireEvent.change(screen.getByLabelText('图像提示词'), {
+      target: { value: '不应被覆盖的参考草稿' },
+    });
+    view.rerender(<ImageForm reuseIntent={{
+      token: 1,
+      parameters: {
+        modelId: 'qwen-image-2.1',
+        prompt: '新的文字复用提示词',
+        width: 1280,
+        height: 704,
+        steps: 33,
+        seed: 42,
+        seedMode: 'increment',
+        referenceImagePaths: [],
+        batchCount: 1,
+      },
+    }} />);
+
+    expect(screen.getByRole('tab', { name: '文字生图' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByLabelText('分辨率')).toHaveValue('reuse');
+    fireEvent.change(screen.getByLabelText('图像比例'), {
+      target: { value: '16:9 (Widescreen)' },
+    });
+    expect(screen.getByLabelText('分辨率')).toHaveValue('1');
+
+    fireEvent.click(screen.getByRole('tab', { name: '参考生图' }));
+    expect(screen.getByLabelText('图像提示词')).toHaveValue('不应被覆盖的参考草稿');
+    expect(smo.jobs.start).not.toHaveBeenCalled();
+  });
+
+  test('复用参考图授权或文件缺失时清晰报错且不能自动生成', async () => {
+    smo.files.mediaUrl.mockRejectedValue(new Error('Media file is not allowed'));
+    render(<ImageForm reuseIntent={{
+      token: 1,
+      parameters: {
+        modelId: 'qwen-image-2.1',
+        prompt: '不能绕过参考图授权',
+        width: 1280,
+        height: 704,
+        steps: 33,
+        seed: 42,
+        seedMode: 'increment',
+        referenceImagePaths: ['G:\\missing\\reference.png'],
+        batchCount: 1,
+      },
+    }} />);
+
+    const alerts = await screen.findAllByRole('alert');
+    expect(alerts.some((alert) => /参考图.*(无法使用|授权)|Media file is not allowed/.test(alert.textContent ?? ''))).toBe(true);
+    await waitFor(() => expect(screen.getByRole('button', { name: '生成图像' })).toBeDisabled());
+    fireEvent.submit(screen.getByRole('button', { name: '生成图像' }).closest('form')!);
     expect(smo.jobs.start).not.toHaveBeenCalled();
   });
 });

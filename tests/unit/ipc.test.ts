@@ -28,6 +28,7 @@ import { FileSanmaoConfigStore } from '../../src/main/sanmao-config';
 import { SanmaoService } from '../../src/main/sanmao-service';
 import { SkillsService } from '../../src/main/skills';
 import { Store } from '../../src/main/store';
+import { WorkService } from '../../src/main/works';
 import { MediaRegistry } from '../../src/main/media';
 import { loadImageModelRegistry } from '../../src/shared/image-models';
 import {
@@ -275,6 +276,12 @@ async function createHarness(overrides: Partial<IpcServices> = {}) {
     retryWork: async () => ({ id: 'injected-retry' }),
     deleteWork: async () => {
       throw new Error('Unexpected deleteWork call');
+    },
+    setFavorite: async () => {
+      throw new Error('Unexpected setFavorite call');
+    },
+    revealWork: async () => {
+      throw new Error('Unexpected revealWork call');
     },
     jobCoordinator,
     llm: {
@@ -1106,6 +1113,21 @@ describe('IPC input schema', () => {
         modelDirectory: 'G:\\models',
       },
     });
+    expect(schema.parse({
+      channel: 'works:setFavorite',
+      payload: { id: 'work-1', favorite: true },
+    })).toEqual({
+      channel: 'works:setFavorite',
+      payload: { id: 'work-1', favorite: true },
+    });
+    expect(schema.parse({ channel: 'works:reveal', payload: {} })).toEqual({
+      channel: 'works:reveal',
+      payload: {},
+    });
+    expect(schema.parse({ channel: 'works:reveal', payload: { id: 'work-1' } })).toEqual({
+      channel: 'works:reveal',
+      payload: { id: 'work-1' },
+    });
     expect(hardware).toMatchObject({
       payload: { mode: 'text', profile: hardwareProfile },
     });
@@ -1217,6 +1239,13 @@ describe('IPC input schema', () => {
     { channel: 'works:rename', payload: { id: 'work-1', title: '   ' } },
     { channel: 'works:rename', payload: { id: 'work-1', title: '题'.repeat(121) } },
     { channel: 'works:rename', payload: { id: 'work-1', title: '新标题', outputPath: 'x' } },
+    { channel: 'works:setFavorite', payload: { id: '', favorite: true } },
+    { channel: 'works:setFavorite', payload: { id: 'work-1' } },
+    { channel: 'works:setFavorite', payload: { id: 'work-1', favorite: 'true' } },
+    { channel: 'works:setFavorite', payload: { id: 'work-1', favorite: true, path: 'G:\\x' } },
+    { channel: 'works:reveal', payload: { id: '' } },
+    { channel: 'works:reveal', payload: { path: 'G:\\outside' } },
+    { channel: 'works:reveal', payload: { id: 'work-1', path: 'G:\\outside' } },
   ])('rejects invalid avatar mutation input: %j', (request) => {
     expect(() => createIpcSchema().parse(request)).toThrow();
   });
@@ -2133,6 +2162,52 @@ describe('main-process IPC handlers', () => {
     expect(harness.store.getWork(work.id)?.title).toBe('发布会成片');
   });
 
+  test('sets favorites through the real work service and keeps metadata', async () => {
+    const harness = await createHarness();
+    const workService = new WorkService({
+      outputDirectory: join(harness.directory, 'output'),
+      store: harness.store,
+      openFolder: async () => undefined,
+    });
+    harness.services.setFavorite = async (id, favorite) =>
+      workService.setFavorite(id, favorite);
+    const work = harness.store.addWork({
+      id: 'image-favorite',
+      avatarId: null,
+      mode: 'image',
+      outputPath: null,
+      status: 'done',
+      metadata: { workflowVersion: 'anima-turbo.json', custom: 'keep' },
+    });
+
+    const updated = await harness.invoke('works:setFavorite', {
+      id: work.id,
+      favorite: true,
+    }) as Work;
+
+    expect(updated.metadata).toEqual({
+      workflowVersion: 'anima-turbo.json',
+      custom: 'keep',
+      favorite: true,
+    });
+    expect(harness.store.getWork(work.id)).toEqual(updated);
+  });
+
+  test('dispatches reveal with no path and rejects renderer path injection before the service', async () => {
+    const revealed: Array<string | undefined> = [];
+    const harness = await createHarness({
+      revealWork: async (id) => {
+        revealed.push(id);
+      },
+    });
+
+    await expect(harness.invoke('works:reveal')).resolves.toBeUndefined();
+    await expect(harness.invoke('works:reveal', { id: 'work-1' })).resolves.toBeUndefined();
+    await expect(harness.invoke('works:reveal', { path: 'G:\\outside' })).rejects.toThrow();
+
+    expect(revealed).toEqual([undefined, 'work-1']);
+  });
+
   test('uses saved main-process credentials for all LLM services', async () => {
     const apiKey = 'sk-main-process-only';
     const upstream = await useUpstream((request, response, body) => {
@@ -2815,7 +2890,7 @@ describe('preload API', () => {
       'validate',
     ]);
     expect(Object.keys(api.hardware).sort()).toEqual(['apply', 'detect', 'recommend', 'reset']);
-    expect(Object.keys(api.works)).toEqual(['delete', 'list', 'rename']);
+    expect(Object.keys(api.works)).toEqual(['delete', 'list', 'rename', 'reveal', 'setFavorite']);
     expect(Object.keys(api.files).sort()).toEqual([
       'authorizeDroppedAudio',
       'authorizeDroppedImage',
@@ -3182,6 +3257,21 @@ describe('preload API', () => {
       channel: 'works:rename',
       payload: { id: 'work-1', title: '新标题' },
       call: (smo: SmoApi) => smo.works.rename({ id: 'work-1', title: '新标题' }),
+    },
+    {
+      channel: 'works:setFavorite',
+      payload: { id: 'work-1', favorite: true },
+      call: (smo: SmoApi) => smo.works.setFavorite('work-1', true),
+    },
+    {
+      channel: 'works:reveal',
+      payload: {},
+      call: (smo: SmoApi) => smo.works.reveal(),
+    },
+    {
+      channel: 'works:reveal',
+      payload: { id: 'work-1' },
+      call: (smo: SmoApi) => smo.works.reveal({ id: 'work-1' }),
     },
     {
       channel: 'window:minimize',

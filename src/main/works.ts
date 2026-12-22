@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
-import { lstat, readdir, realpath, rm } from 'node:fs/promises';
+import { lstat, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
-import type { WorkMode } from '../shared/types';
+import type { Work, WorkMode } from '../shared/types';
 import type { Store } from './store';
 
 const execFileAsync = promisify(execFile);
@@ -351,7 +351,8 @@ async function deleteWorkTreeByHandle(tree: ManagedWorkTree): Promise<void> {
 
 export interface WorkServiceOptions {
   outputDirectory: string;
-  store: Pick<Store, 'getWork' | 'deleteWork'>;
+  store: Pick<Store, 'getWork' | 'deleteWork' | 'updateWork'>;
+  openFolder?: (path: string) => Promise<void>;
   removeFile?: typeof rm;
 }
 
@@ -369,13 +370,78 @@ function assertInside(root: string, candidate: string): void {
 
 export class WorkService {
   private readonly outputDirectory: string;
-  private readonly store: Pick<Store, 'getWork' | 'deleteWork'>;
+  private readonly store: Pick<Store, 'getWork' | 'deleteWork' | 'updateWork'>;
+  private readonly openFolder?: (path: string) => Promise<void>;
   private readonly removeFile?: typeof rm;
 
   constructor(options: WorkServiceOptions) {
     this.outputDirectory = options.outputDirectory;
     this.store = options.store;
+    this.openFolder = options.openFolder;
     this.removeFile = options.removeFile;
+  }
+
+  setFavorite(id: string, favorite: boolean): Work {
+    const workId = assertValidWorkId(id);
+    const work = this.store.getWork(workId);
+    if (work === null) {
+      throw new Error(`Work not found: ${workId}`);
+    }
+    return this.store.updateWork(workId, {
+      metadata: { ...work.metadata, favorite },
+    });
+  }
+
+  async revealWork(id?: string): Promise<void> {
+    const openFolder = this.openFolder;
+    if (openFolder === undefined) {
+      throw new Error('Safe output folder opener is not configured');
+    }
+    const root = resolve(this.outputDirectory);
+    let realRoot: string;
+    try {
+      realRoot = await realpath(root);
+    } catch {
+      throw new Error('Output directory does not exist');
+    }
+    if (!(await stat(realRoot)).isDirectory()) {
+      throw new Error('Output directory is not a directory');
+    }
+    if (id === undefined) {
+      await openFolder(realRoot);
+      return;
+    }
+
+    const workId = assertValidWorkId(id);
+    const work = this.store.getWork(workId);
+    if (work === null) {
+      throw new Error(`Work not found: ${workId}`);
+    }
+    if (work.outputPath === null || work.outputPath.trim().length === 0) {
+      throw new Error(`Work has no registered output: ${workId}`);
+    }
+    const candidate = resolve(work.outputPath);
+    assertInside(root, candidate);
+    let realOutput: string;
+    try {
+      realOutput = await realpath(candidate);
+    } catch {
+      throw new Error(`Work output file does not exist: ${workId}`);
+    }
+    assertInside(realRoot, realOutput);
+    if (!(await stat(realOutput)).isFile()) {
+      throw new Error(`Work output is not a regular file: ${workId}`);
+    }
+    const parent = dirname(realOutput);
+    const relativeParent = relative(realRoot, parent);
+    if (
+      relativeParent === '..' ||
+      relativeParent.startsWith(`..${sep}`) ||
+      isAbsolute(relativeParent)
+    ) {
+      throw new Error('Work output must be inside the output directory');
+    }
+    await openFolder(parent);
   }
 
   async deleteWork(id: string): Promise<void> {

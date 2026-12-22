@@ -640,6 +640,143 @@ body[data-window-maximized='true'] .window-resize-handle {
   flex: 1 1 140px;
 }
 
+.recent-images {
+  min-width: 0;
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid #dce3dd;
+}
+
+.recent-images-header,
+.recent-images-toolbar,
+.recent-image-heading,
+.recent-image-actions {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.recent-images-header {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.recent-images-header h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.recent-images-filters,
+.recent-images-toolbar,
+.recent-image-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.recent-images-toolbar {
+  margin-top: 10px;
+}
+
+.recent-images-filters .button,
+.recent-images-toolbar .button,
+.recent-image-actions .button {
+  min-height: 30px;
+  padding: 5px 8px;
+  gap: 5px;
+  font-size: 12px;
+  text-decoration: none;
+}
+
+.recent-images-list {
+  max-height: 380px;
+  margin: 10px 0 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.recent-image-item {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 0;
+  border-bottom: 1px solid #e5eae6;
+}
+
+.recent-image-item:last-child {
+  border-bottom: 0;
+}
+
+.recent-image-thumbnail {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  overflow: hidden;
+  color: #68746c;
+  background: #f2f5f2;
+  border-radius: var(--radius-control);
+}
+
+.recent-image-thumbnail img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.recent-image-copy {
+  display: grid;
+  align-content: start;
+  min-width: 0;
+  gap: 3px;
+}
+
+.recent-image-heading {
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.recent-image-heading strong {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recent-image-heading .status-badge {
+  flex: 0 0 auto;
+  font-size: 10px;
+}
+
+.recent-image-copy code,
+.recent-image-model {
+  overflow: hidden;
+  color: #68746c;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recent-image-actions {
+  margin-top: 4px;
+}
+
+.recent-images-empty {
+  margin: 12px 0 0;
+  color: #68746c;
+  font-size: 12px;
+}
+
+.work-actions .button {
+  text-decoration: none;
+}
+
 /* Keep 1280px windows in two columns when a vertical scrollbar consumes width. */
 @container (min-width: 1024px) {
   .studio-workspace-grid {

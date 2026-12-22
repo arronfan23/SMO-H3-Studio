@@ -20,6 +20,7 @@ import type {
   MediaAssetKind,
   Work,
 } from '../shared/types';
+import type { ImageReuseParameters } from '../shared/image-reuse';
 import { AvatarsPage } from './AvatarsPage';
 import { EnvironmentWizard } from './EnvironmentWizard';
 import { MediaAssetsPage } from './MediaAssetsPage';
@@ -92,6 +93,11 @@ export type StudioIntent = {
   audioPath: string;
 };
 
+export type ImageStudioIntent = {
+  token: number;
+  parameters: ImageReuseParameters;
+};
+
 interface StudioApplicationProps {
   initialModelDirectory: string;
 }
@@ -115,6 +121,7 @@ function StudioApplication({ initialModelDirectory }: StudioApplicationProps) {
   const [avatarsError, setAvatarsError] = useState<string | null>(null);
   const [modelDirectory, setModelDirectory] = useState(initialModelDirectory);
   const [studioIntent, setStudioIntent] = useState<StudioIntent | null>(null);
+  const [imageIntent, setImageIntent] = useState<ImageStudioIntent | null>(null);
   const studioIntentTokenRef = useRef(0);
   const mediaAssetsRequestRef = useRef(0);
   const mountedRef = useRef(true);
@@ -288,6 +295,13 @@ function StudioApplication({ initialModelDirectory }: StudioApplicationProps) {
     setPage('studio');
   };
 
+  const reuseImageParameters = (parameters: ImageReuseParameters): void => {
+    const token = ++studioIntentTokenRef.current;
+    setImageIntent({ token, parameters });
+    setStudioMode('image');
+    setPage('studio');
+  };
+
   const selectStudioMode = (mode: StudioMode): void => {
     setPage('studio');
     setStudioMode(mode);
@@ -438,6 +452,7 @@ function StudioApplication({ initialModelDirectory }: StudioApplicationProps) {
               onOpenWorks={() => setPage('works')}
               pageActive={page === 'studio'}
               intent={studioIntent}
+              imageIntent={imageIntent}
               mode={studioMode}
               onModeChange={setStudioMode}
             />
@@ -498,6 +513,7 @@ function StudioApplication({ initialModelDirectory }: StudioApplicationProps) {
               avatars={avatars}
               onUseSpeech={useSpeechInAudioDigitalHuman}
               onImportImage={importImageAsAvatar}
+              onReuseImage={reuseImageParameters}
             />
           )}
           {page === 'settings' && (

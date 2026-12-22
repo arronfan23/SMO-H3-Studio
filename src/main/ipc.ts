@@ -38,6 +38,7 @@ import type {
   SpeechCapabilities,
   SpeechMode,
   VideoMode,
+  Work,
 } from '../shared/types';
 
 export interface IpcHandlerContext {
@@ -59,6 +60,8 @@ export interface IpcServices {
   startGeneration: GenerationHandler;
   retryWork: (id: string) => Promise<GenerationStartResult>;
   deleteWork: (id: string) => Promise<void>;
+  setFavorite: (id: string, favorite: boolean) => Work | Promise<Work>;
+  revealWork: (id?: string) => Promise<void>;
   jobCoordinator: Pick<
     JobCoordinator,
     'activeCount' | 'activeId' | 'cancel' | 'cancelActive'
@@ -345,6 +348,11 @@ async function dispatch(
       return undefined;
     case 'works:rename':
       return services.store.renameWork(request.payload.id, request.payload.title);
+    case 'works:setFavorite':
+      return services.setFavorite(request.payload.id, request.payload.favorite);
+    case 'works:reveal':
+      await services.revealWork(request.payload.id);
+      return undefined;
     case 'comfy:health':
       return services.comfy.health();
     case 'comfy:start':

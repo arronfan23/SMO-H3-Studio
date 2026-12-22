@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
-import { ExternalLink, FolderOpen, Pencil, Play, RefreshCw, RotateCcw, Trash2, UserPlus, X } from 'lucide-react';
+import { Download, ExternalLink, FolderOpen, Pencil, Play, RefreshCw, RotateCcw, Star, Trash2, UserPlus, X } from 'lucide-react';
+import { parseImageReuseParameters, type ImageReuseParameters } from '../shared/image-reuse';
 import type { Avatar, Work, WorkMode, WorkStatus } from '../shared/types';
 import { StatusBadge } from './JobStatus';
 import { WorkProgressBar } from './WorkProgressBar';
 import { useMediaUrl } from './useMediaUrl';
-import { errorMessage, fileName, formatElapsedDuration, parentPath, readWorkExecution, readWorkProgress } from './ui';
+import { errorMessage, fileName, formatElapsedDuration, readWorkExecution, readWorkProgress } from './ui';
 
 type WorkType = 'all' | 'speech' | 'image' | 'video';
 type VideoType = 'all' | 'text' | 'audio';
@@ -54,6 +55,17 @@ function WorkMedia({ work }: { work: Work }) {
     return <img aria-label={`作品图像 ${work.id}`} alt={`作品图像 ${work.id}`} src={url} />;
   }
   return <video aria-label={`作品视频 ${work.id}`} controls preload="metadata" src={url} />;
+}
+
+function ImageWorkDownload({ outputPath }: { outputPath: string }) {
+  const { url } = useMediaUrl(outputPath);
+  if (url === null) return null;
+  return (
+    <a className="button button-secondary" href={url} download={fileName(outputPath)}>
+      <Download size={16} aria-hidden="true" />
+      下载
+    </a>
+  );
 }
 
 /**
@@ -114,10 +126,12 @@ export function WorksPage({
   avatars,
   onUseSpeech,
   onImportImage,
+  onReuseImage,
 }: {
   avatars: Avatar[];
   onUseSpeech?: (audioPath: string) => void;
   onImportImage?: (work: Work) => Promise<void>;
+  onReuseImage?: (parameters: ImageReuseParameters) => void;
 }) {
   const [works, setWorks] = useState<Work[]>([]);
   const [loading, setLoading] = useState(true);
@@ -125,6 +139,8 @@ export function WorksPage({
   const [workType, setWorkType] = useState<WorkType>('all');
   const [videoType, setVideoType] = useState<VideoType>('all');
   const [status, setStatus] = useState<StatusFilter>('all');
+  const [favoriteOnly, setFavoriteOnly] = useState(false);
+  const [favoritePending, setFavoritePending] = useState<Set<string>>(new Set());
   const [retrying, setRetrying] = useState<Set<string>>(new Set());
   const [retryError, setRetryError] = useState<Record<string, string>>({});
   const [deleteTarget, setDeleteTarget] = useState<Work | null>(null);
@@ -194,8 +210,11 @@ export function WorksPage({
       }
       return work.mode === workType;
     });
-    return modeFilteredWorks.filter((work) => status === 'all' || work.status === status);
-  }, [works, workType, videoType, status]);
+    return modeFilteredWorks.filter((work) =>
+      (status === 'all' || work.status === status) &&
+      (!favoriteOnly || work.metadata?.favorite === true),
+    );
+  }, [works, workType, videoType, status, favoriteOnly]);
 
   const avatarName = (id: string | null): string =>
     id === null
@@ -262,11 +281,50 @@ export function WorksPage({
       return;
     }
     try {
-      await window.smo.files.openFolder(parentPath(work.outputPath));
+      await window.smo.works.reveal({ id: work.id });
     } catch (openError) {
       if (mountedRef.current) {
         setRetryError((current) => ({ ...current, [work.id]: errorMessage(openError) }));
       }
+    }
+  };
+
+  const toggleFavorite = async (work: Work): Promise<void> => {
+    if (favoritePending.has(work.id)) return;
+    setFavoritePending((current) => new Set(current).add(work.id));
+    setRetryError((current) => ({ ...current, [work.id]: '' }));
+    try {
+      const updated = await window.smo.works.setFavorite(
+        work.id,
+        work.metadata?.favorite !== true,
+      );
+      if (mountedRef.current) {
+        setWorks((current) => current.map((candidate) =>
+          candidate.id === updated.id ? updated : candidate,
+        ));
+      }
+    } catch (favoriteError) {
+      if (mountedRef.current) {
+        setRetryError((current) => ({ ...current, [work.id]: errorMessage(favoriteError) }));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setFavoritePending((current) => {
+          const next = new Set(current);
+          next.delete(work.id);
+          return next;
+        });
+      }
+    }
+  };
+
+  const reuseImage = (work: Work): void => {
+    if (onReuseImage === undefined) return;
+    try {
+      setRetryError((current) => ({ ...current, [work.id]: '' }));
+      onReuseImage(parseImageReuseParameters(work));
+    } catch (reuseError) {
+      setRetryError((current) => ({ ...current, [work.id]: errorMessage(reuseError) }));
     }
   };
 
@@ -474,6 +532,17 @@ export function WorksPage({
             </button>
           ))}
         </div>
+        <div className="works-filter-group" role="group" aria-label="收藏筛选">
+          <button
+            type="button"
+            className={favoriteOnly ? 'button button-primary' : 'button button-secondary'}
+            aria-pressed={favoriteOnly}
+            onClick={() => setFavoriteOnly((current) => !current)}
+          >
+            <Star size={14} fill={favoriteOnly ? 'currentColor' : 'none'} aria-hidden="true" />
+            只看收藏
+          </button>
+        </div>
       </div>
       {loading ? (
         <div className="page-state">正在读取作品…</div>
@@ -510,6 +579,33 @@ export function WorksPage({
               {retryError[work.id] && <p className="form-error" role="alert">{retryError[work.id]}</p>}
               {work.status === 'done' && work.outputPath && <WorkMedia work={work} />}
               <div className="work-actions">
+                {work.mode === 'image' && (
+                  <>
+                    <button
+                      className="button button-secondary"
+                      type="button"
+                      disabled={favoritePending.has(work.id)}
+                      onClick={() => void toggleFavorite(work)}
+                    >
+                      <Star
+                        size={16}
+                        fill={work.metadata?.favorite === true ? 'currentColor' : 'none'}
+                        aria-hidden="true"
+                      />
+                      {work.metadata?.favorite === true ? '取消收藏' : '收藏'}
+                    </button>
+                    {onReuseImage !== undefined && (
+                      <button
+                        className="button button-secondary"
+                        type="button"
+                        onClick={() => reuseImage(work)}
+                      >
+                        <RotateCcw size={16} aria-hidden="true" />
+                        复用参数
+                      </button>
+                    )}
+                  </>
+                )}
                 <button
                   className="button button-secondary"
                   type="button"
@@ -569,6 +665,7 @@ export function WorksPage({
                   )}
                 {work.status === 'done' && work.outputPath && (
                   <>
+                    {work.mode === 'image' && <ImageWorkDownload outputPath={work.outputPath} />}
                     <button
                       className="button button-secondary"
                       type="button"

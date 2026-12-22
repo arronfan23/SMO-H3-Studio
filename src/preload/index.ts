@@ -158,6 +158,11 @@ const api: SmoApi = {
     delete: (id) => ipcRenderer.invoke('works:delete', { id }),
     list: () => ipcRenderer.invoke('works:list', {}),
     rename: (input) => ipcRenderer.invoke('works:rename', input),
+    reveal: async (input) => {
+      await ipcRenderer.invoke('works:reveal', input ?? {});
+    },
+    setFavorite: (id, favorite) =>
+      ipcRenderer.invoke('works:setFavorite', { id, favorite }),
   },
   window: {
     minimize: () => ipcRenderer.invoke('window:minimize', {}),

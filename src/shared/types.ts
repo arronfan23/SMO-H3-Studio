@@ -213,6 +213,8 @@ export interface LongAudioWorkMetadata {
 
 export interface WorkMetadata {
   [key: string]: unknown;
+  /** User-managed library flag stored alongside the generation snapshot. */
+  favorite?: boolean;
   /** Actual image model used for generation; absent on legacy works. */
   modelId?: ImageModelId;
   /** Sequential image batch identity and one-based position. */

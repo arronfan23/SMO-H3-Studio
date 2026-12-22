@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Image as ImageIcon } from 'lucide-react';
 import {
   ASPECT_RATIO_OPTIONS,
@@ -11,6 +11,7 @@ import {
   type ImageResolutionMegapixels,
 } from '../shared/image-options';
 import type { ImageModelId } from '../shared/image-models';
+import type { ImageReuseParameters } from '../shared/image-reuse';
 import {
   resolveH3Resolution,
   resolveResolutionForDimensions,
@@ -22,6 +23,7 @@ import { PromptTemplatePicker } from './PromptTemplatePicker';
 import { ReferenceImagePicker } from './ReferenceImagePicker';
 import { StepNumberField } from './StepNumberField';
 import { GenerationResultPreview } from './GenerationResultPreview';
+import { RecentImagesPanel } from './RecentImagesPanel';
 import { StudioWorkspace } from './StudioWorkspace';
 import { errorMessage } from './ui';
 import { useMediaUrl } from './useMediaUrl';
@@ -52,6 +54,7 @@ export function ImageForm({
   onOpenWorks,
   syncRevision = 0,
   onJobStarted,
+  reuseIntent = null,
 }: {
   active?: boolean;
   pageActive?: boolean;
@@ -59,6 +62,7 @@ export function ImageForm({
   onOpenWorks?: () => void;
   syncRevision?: number;
   onJobStarted?: () => Promise<boolean | void>;
+  reuseIntent?: { token: number; parameters: ImageReuseParameters } | null;
 }) {
   const [imageMode, setImageMode] = useState<ImageMode>('text');
   const [referenceImagePaths, setReferenceImagePaths] = useState<string[]>([]);
@@ -74,7 +78,13 @@ export function ImageForm({
   const [batchCount, setBatchCount] = useState(1);
   const [seedMode, setSeedMode] = useState<'increment' | 'random'>('increment');
   const [modelId, setModelId] = useState<ImageModelId>('qwen-image-2.1');
+  const [resolutionOverrideState, setResolutionOverrideState] = useState<{
+    mode: ImageMode;
+    width: number;
+    height: number;
+  } | null>(null);
   const stepsCustomizedRef = useRef(false);
+  const handledReuseTokenRef = useRef<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [jobId, setJobId] = useState<string | null>(null);
@@ -85,6 +95,9 @@ export function ImageForm({
     naturalHeight: number;
   } | null>(null);
   const firstReferencePath = referenceImagePaths[0] ?? null;
+  const resolutionOverride = resolutionOverrideState?.mode === imageMode
+    ? resolutionOverrideState
+    : null;
   const referenceContextRef = useRef({
     imageMode,
     firstReferencePath,
@@ -100,12 +113,14 @@ export function ImageForm({
     referenceDimensions.version === referenceSelectionVersion
     ? referenceDimensions
     : null;
-  const referenceResolution = imageMode === 'reference' && currentReferenceDimensions !== null
-    ? resolveResolutionForDimensions(
-        currentReferenceDimensions.naturalWidth,
-        currentReferenceDimensions.naturalHeight,
-        megapixels,
-      )
+  const referenceResolution = imageMode === 'reference'
+    ? resolutionOverride ?? (currentReferenceDimensions !== null
+      ? resolveResolutionForDimensions(
+          currentReferenceDimensions.naturalWidth,
+          currentReferenceDimensions.naturalHeight,
+          megapixels,
+        )
+      : null)
     : null;
   const prompt = imageMode === 'text' ? textPrompt : referencePrompt;
   const referenceResolutionError = referenceResolution !== null &&
@@ -157,6 +172,45 @@ export function ImageForm({
     setError((current) => current === JOB_SYNC_ERROR ? null : current);
   }, [syncRevision]);
 
+  const applyReuseParameters = useCallback((parameters: ImageReuseParameters): void => {
+    const nextMode: ImageMode = parameters.referenceImagePaths.length > 0 ? 'reference' : 'text';
+    stepsCustomizedRef.current = true;
+    setModelId(parameters.modelId);
+    setImageMode(nextMode);
+    if (nextMode === 'reference') {
+      setReferencePrompt(parameters.prompt);
+    } else {
+      setTextPrompt(parameters.prompt);
+    }
+    setReferenceSelectionVersion((version) => version + 1);
+    setReferenceImagePaths([...parameters.referenceImagePaths]);
+    setReferenceDimensions(null);
+    setResolutionOverrideState({
+      mode: nextMode,
+      width: parameters.width,
+      height: parameters.height,
+    });
+    setSeed(parameters.seed);
+    setSteps(parameters.steps);
+    setBatchCount(parameters.batchCount);
+    setSeedMode(parameters.seedMode);
+    setError(null);
+  }, []);
+
+  useEffect(() => {
+    if (reuseIntent === null) return;
+    const handledToken = handledReuseTokenRef.current;
+    if (handledToken !== null && reuseIntent.token <= handledToken) return;
+    handledReuseTokenRef.current = reuseIntent.token;
+    applyReuseParameters(reuseIntent.parameters);
+  }, [applyReuseParameters, reuseIntent]);
+
+  useEffect(() => {
+    if (imageMode === 'reference' && firstReferenceError !== null) {
+      setError(`参考图无法使用：${firstReferenceError}。请重新选择参考图。`);
+    }
+  }, [firstReferenceError, imageMode]);
+
   const generationDisabled =
     !interactionActive ||
     submitting ||
@@ -165,6 +219,8 @@ export function ImageForm({
     imageModelOperation !== null ||
     (imageMode === 'reference' &&
       (referenceImagePaths.length === 0 ||
+        firstReferenceUrl === null ||
+        firstReferenceError !== null ||
         referenceResolution === null ||
         referenceResolutionError !== null));
 
@@ -193,6 +249,7 @@ export function ImageForm({
     setReferenceSelectionVersion((version) => version + 1);
     setReferenceImagePaths(paths);
     setReferenceDimensions(null);
+    setResolutionOverrideState(null);
   };
 
   const startGeneration = async (): Promise<void> => {
@@ -207,6 +264,14 @@ export function ImageForm({
     }
     if (imageMode === 'reference' && referenceImagePaths.length === 0) {
       setError('请至少添加 1 张参考图。');
+      return;
+    }
+    if (imageMode === 'reference' && firstReferenceError !== null) {
+      setError(`参考图无法使用：${firstReferenceError}。请重新选择参考图。`);
+      return;
+    }
+    if (imageMode === 'reference' && firstReferenceUrl === null) {
+      setError('参考图尚未完成读取和授权验证，请稍候或重新选择。');
       return;
     }
     const text = prompt.trim();
@@ -234,9 +299,9 @@ export function ImageForm({
       return;
     }
 
-    const resolution = imageMode === 'reference'
+    const resolution = resolutionOverride ?? (imageMode === 'reference'
       ? referenceResolution
-      : resolveH3Resolution(aspectRatio, megapixels);
+      : resolveH3Resolution(aspectRatio, megapixels));
     if (resolution === null) {
       setError('首图尺寸尚未读取完成，请稍候再生成。');
       return;
@@ -305,13 +370,20 @@ export function ImageForm({
       <label htmlFor="image-resolution">分辨率</label>
       <select
         id="image-resolution"
-        value={String(megapixels)}
+        value={resolutionOverride !== null ? 'reuse' : String(megapixels)}
         disabled={submitting || busy}
         onChange={(event) => {
+          setResolutionOverrideState(null);
+          if (event.target.value === 'reuse') return;
           setMegapixels(Number(event.target.value) as ImageResolutionMegapixels);
           setError(null);
         }}
       >
+        {resolutionOverride !== null && (
+          <option value="reuse">
+            {resolutionOverride.width} × {resolutionOverride.height} px（复用）
+          </option>
+        )}
         {IMAGE_RESOLUTION_OPTIONS.map((option) => {
           const resolution = imageMode === 'reference'
             ? currentReferenceDimensions === null
@@ -492,9 +564,10 @@ export function ImageForm({
                   id="image-aspect"
                   value={aspectRatio}
                   disabled={submitting || busy}
-                  onChange={(event) =>
-                    setAspectRatio(event.target.value as AspectRatio)
-                  }
+                  onChange={(event) => {
+                    setResolutionOverrideState(null);
+                    setAspectRatio(event.target.value as AspectRatio);
+                  }}
                 >
                   {ASPECT_RATIO_OPTIONS.map((option) => (
                     <option key={option.value} value={option.value}>
@@ -606,6 +679,8 @@ export function ImageForm({
                 ? referenceResolutionError
                 : referenceResolution === null
                   ? firstReferenceError ?? '正在读取首图尺寸，完成后才能生成图像。'
+                  : resolutionOverride !== null
+                    ? `输出 ${referenceResolution.width} × ${referenceResolution.height} px（复用精确尺寸）。`
                   : currentReferenceDimensions !== null
                     ? `首图 ${currentReferenceDimensions.naturalWidth} × ${currentReferenceDimensions.naturalHeight} px，输出 ${referenceResolution.width} × ${referenceResolution.height} px。`
                     : ''}
@@ -625,6 +700,12 @@ export function ImageForm({
         output={<>
           <JobStatus jobId={jobId} active={active && pageActive} allowCancel />
           <GenerationResultPreview jobId={jobId} onOpenWorks={onOpenWorks ?? (() => undefined)} />
+          <RecentImagesPanel
+            active={active && pageActive}
+            syncRevision={syncRevision}
+            onReuse={applyReuseParameters}
+            onOpenWorks={onOpenWorks ?? (() => undefined)}
+          />
         </>}
       />
     </section>

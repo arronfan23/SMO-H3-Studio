@@ -1,6 +1,7 @@
 import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Image as ImageIcon, Mic, UserPlus, Video } from 'lucide-react';
 import type { Avatar } from '../shared/types';
+import type { ImageReuseParameters } from '../shared/image-reuse';
 import type { StudioIntent, StudioMode } from './App';
 import { AudioDigitalHumanForm } from './AudioDigitalHumanForm';
 import { ImageForm } from './ImageForm';
@@ -21,6 +22,7 @@ export function StudioPage({
   onOpenWorks,
   pageActive = true,
   intent = null,
+  imageIntent = null,
   mode: controlledMode,
   onModeChange,
 }: {
@@ -32,6 +34,7 @@ export function StudioPage({
   onOpenWorks?: () => void;
   pageActive?: boolean;
   intent?: StudioIntent | null;
+  imageIntent?: { token: number; parameters: ImageReuseParameters } | null;
   mode?: StudioMode;
   onModeChange?: (mode: StudioMode) => void;
 }) {
@@ -276,6 +279,7 @@ export function StudioPage({
             onOpenWorks={onOpenWorks}
             syncRevision={syncRevision}
             onJobStarted={refresh}
+            reuseIntent={imageIntent}
           />
         </section>
       </section>

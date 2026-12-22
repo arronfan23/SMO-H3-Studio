@@ -2,7 +2,7 @@
 
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
@@ -75,6 +75,7 @@ interface Harness {
   store: Store;
   service: WorkService;
   avatarId: string;
+  openFolder: ReturnType<typeof vi.fn<(path: string) => Promise<void>>>;
 }
 
 function createLongAudioMetadata(
@@ -139,6 +140,7 @@ async function createHarness(
   const outputDirectory = join(directory, 'output');
   await mkdir(outputDirectory, { recursive: true });
   const store = new Store(join(directory, 'studio.sqlite'));
+  const openFolder = vi.fn(async (_path: string): Promise<void> => undefined);
   const avatar = store.createAvatar({
     name: 'Presenter',
     photoPath: join(directory, 'photo.png'),
@@ -146,9 +148,17 @@ async function createHarness(
   const service = new WorkService({
     outputDirectory,
     store,
+    openFolder,
     ...(removeFile === undefined ? {} : { removeFile }),
   });
-  const harness: Harness = { directory, outputDirectory, store, service, avatarId: avatar.id };
+  const harness: Harness = {
+    directory,
+    outputDirectory,
+    store,
+    service,
+    avatarId: avatar.id,
+    openFolder,
+  };
   harnesses.push(harness);
   return harness;
 }
@@ -159,6 +169,134 @@ afterEach(async () => {
     harness.store.close();
     await rm(harness.directory, { recursive: true, force: true });
   }
+});
+
+describe('WorkService favorites and safe reveal', () => {
+  test('persists favorites across restart and preserves every existing metadata field', async () => {
+    const harness = await createHarness();
+    const outputPath = join(harness.outputDirectory, 'SMO-Image', 'favorite.png');
+    await mkdir(dirname(outputPath), { recursive: true });
+    await writeFile(outputPath, 'image');
+    const work = harness.store.addWork({
+      id: 'favorite',
+      avatarId: null,
+      mode: 'image',
+      outputPath,
+      status: 'done',
+      metadata: {
+        modelId: 'anima-turbo',
+        workflowVersion: 'anima-turbo.json',
+        batchId: 'batch-1',
+        batchTotal: 3,
+        request: {
+          mode: 'image',
+          modelId: 'anima-turbo',
+          prompt: '保留完整快照',
+          width: 1344,
+          height: 768,
+          seed: 42,
+          steps: 31,
+        },
+        custom: { keep: true },
+      },
+    });
+
+    const favorite = harness.service.setFavorite(work.id, true);
+
+    expect(favorite).toEqual({
+      ...work,
+      metadata: { ...work.metadata, favorite: true },
+    });
+    expect(favorite.outputPath).toBe(outputPath);
+    expect(harness.openFolder).not.toHaveBeenCalled();
+
+    harness.store.close();
+    harness.store = new Store(join(harness.directory, 'studio.sqlite'));
+    expect(harness.store.getWork(work.id)).toEqual(favorite);
+
+    const reopenedService = new WorkService({
+      outputDirectory: harness.outputDirectory,
+      store: harness.store,
+      openFolder: harness.openFolder,
+    });
+    const unfavorite = reopenedService.setFavorite(work.id, false);
+    expect(unfavorite.metadata).toEqual({ ...work.metadata, favorite: false });
+    expect(harness.store.getWork(work.id)).toEqual(unfavorite);
+  });
+
+  test('rejects favoriting an unknown work without touching output files', async () => {
+    const harness = await createHarness();
+    const outputPath = join(harness.outputDirectory, 'untouched.png');
+    await writeFile(outputPath, 'image');
+
+    expect(() => harness.service.setFavorite('missing', true)).toThrow(/work not found/i);
+    expect(existsSync(outputPath)).toBe(true);
+  });
+
+  test('reveals only the app-services output directory when no id is supplied', async () => {
+    const harness = await createHarness();
+
+    await harness.service.revealWork();
+
+    expect(harness.openFolder).toHaveBeenCalledWith(await realpath(harness.outputDirectory));
+  });
+
+  test('reveals the registered work output parent after canonical path validation', async () => {
+    const harness = await createHarness();
+    const outputPath = join(harness.outputDirectory, 'SMO-Image', 'nested', 'work.png');
+    await mkdir(dirname(outputPath), { recursive: true });
+    await writeFile(outputPath, 'image');
+    const work = harness.store.addWork({
+      id: 'nested-work',
+      avatarId: null,
+      mode: 'image',
+      outputPath,
+      status: 'done',
+    });
+
+    await harness.service.revealWork(work.id);
+
+    expect(harness.openFolder).toHaveBeenCalledWith(dirname(await realpath(outputPath)));
+  });
+
+  test('rejects unknown works and missing outputs', async () => {
+    const harness = await createHarness();
+    const work = harness.store.addWork({
+      id: 'missing-output',
+      avatarId: null,
+      mode: 'image',
+      outputPath: join(harness.outputDirectory, 'missing.png'),
+      status: 'done',
+    });
+    const noOutput = harness.store.addWork({
+      id: 'no-output',
+      avatarId: null,
+      mode: 'image',
+      outputPath: null,
+      status: 'failed',
+    });
+
+    await expect(harness.service.revealWork('unknown')).rejects.toThrow(/work not found/i);
+    await expect(harness.service.revealWork(work.id)).rejects.toThrow(/does not exist|not found/i);
+    await expect(harness.service.revealWork(noOutput.id)).rejects.toThrow(/output|输出/i);
+    expect(harness.openFolder).not.toHaveBeenCalled();
+  });
+
+  test('rejects a registered path outside the output directory', async () => {
+    const harness = await createHarness();
+    const outside = join(harness.directory, 'outside.png');
+    await writeFile(outside, 'image');
+    const work = harness.store.addWork({
+      id: 'outside-work',
+      avatarId: null,
+      mode: 'image',
+      outputPath: outside,
+      status: 'done',
+    });
+
+    await expect(harness.service.revealWork(work.id)).rejects.toThrow(/output directory/i);
+    expect(harness.openFolder).not.toHaveBeenCalled();
+  });
 });
 
 describe('WorkService.deleteWork', () => {
