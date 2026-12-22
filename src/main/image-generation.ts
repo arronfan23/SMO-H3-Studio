@@ -43,7 +43,7 @@ const IMAGE_WORKFLOW_FILENAMES: Record<ImageModelId, string> = {
 const PROGRESS_FLUSH_INTERVAL_MS = 200;
 
 export interface ImageGenerationHandlerOptions {
-  store: Pick<Store, 'addWork' | 'updateWork'>;
+  store: Pick<Store, 'addWork' | 'getWork' | 'updateWork'>;
   comfy: Pick<
     ComfyClient,
     'uploadFile' | 'submit' | 'waitForCompletion' | 'history' | 'cancel'
@@ -464,6 +464,13 @@ export function createImageGenerationHandler(
           }),
       ...(originalRetryOf === undefined ? {} : { retryOf: originalRetryOf }),
     };
+    const withCurrentFavorite = (): WorkMetadata => {
+      const favorite = store.getWork(workId)?.metadata?.favorite;
+      return {
+        ...baseMetadata,
+        ...(favorite === undefined ? {} : { favorite }),
+      };
+    };
     const nowIso = (): string => new Date().toISOString();
     let currentExecution: WorkExecutionState = {
       stage: 'local-queued',
@@ -490,7 +497,7 @@ export function createImageGenerationHandler(
       try {
         store.updateWork(workId, {
           metadata: {
-            ...baseMetadata,
+            ...withCurrentFavorite(),
             execution: currentExecution,
             ...(latestProgress === null ? {} : { progress: latestProgress }),
           },
@@ -532,7 +539,7 @@ export function createImageGenerationHandler(
       try {
         store.updateWork(workId, {
           metadata: {
-            ...baseMetadata,
+            ...withCurrentFavorite(),
             execution: currentExecution,
             progress,
           },

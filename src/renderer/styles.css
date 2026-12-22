@@ -679,16 +679,6 @@ body[data-window-maximized='true'] .window-resize-handle {
   margin-top: 10px;
 }
 
-.recent-images-filters .button,
-.recent-images-toolbar .button,
-.recent-image-actions .button {
-  min-height: 30px;
-  padding: 5px 8px;
-  gap: 5px;
-  font-size: 12px;
-  text-decoration: none;
-}
-
 .recent-images-list {
   max-height: 380px;
   margin: 10px 0 0;
@@ -771,10 +761,6 @@ body[data-window-maximized='true'] .window-resize-handle {
   margin: 12px 0 0;
   color: #68746c;
   font-size: 12px;
-}
-
-.work-actions .button {
-  text-decoration: none;
 }
 
 /* Keep 1280px windows in two columns when a vertical scrollbar consumes width. */
@@ -1672,6 +1658,20 @@ body[data-window-maximized='true'] .window-resize-handle {
   overflow-wrap: anywhere;
   border: 1px solid transparent;
   border-radius: var(--radius-control);
+}
+
+.recent-images-filters .button,
+.recent-images-toolbar .button,
+.recent-image-actions .button {
+  min-height: 30px;
+  padding: 5px 8px;
+  gap: 5px;
+  font-size: 12px;
+  text-decoration: none;
+}
+
+.work-actions .button {
+  text-decoration: none;
 }
 
 .prompt-template-picker .button {

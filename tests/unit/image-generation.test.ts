@@ -32,6 +32,7 @@ import { JobCoordinator, type JobEvent } from '../../src/main/jobs';
 import { MediaComponentService } from '../../src/main/media-components';
 import { MediaRegistry } from '../../src/main/media';
 import { Store } from '../../src/main/store';
+import { WorkService } from '../../src/main/works';
 import type { MediaComponentState } from '../../src/shared/media-components';
 import {
   loadImageModelRegistry,
@@ -1039,6 +1040,80 @@ describe('image output safety', () => {
 });
 
 describe('image progress, completion, and cancellation', () => {
+  test('image preserves a running favorite through stage, progress, and finalizing writes', async () => {
+    const waitingForCompletion = deferred();
+    const allowStageUpdate = deferred();
+    const allowProgress = deferred();
+    const allowCompletion = deferred();
+    const harness = await createHarness();
+    vi.spyOn(harness.comfy, 'waitForCompletion').mockImplementation(
+      async (_promptId, onProgress, onUpdate) => {
+        waitingForCompletion.resolve();
+        await allowStageUpdate.promise;
+        onUpdate?.({ stage: 'executing', queuePosition: 0 });
+        await allowProgress.promise;
+        onProgress?.({ value: 4, max: 30 });
+        await allowCompletion.promise;
+      },
+    );
+    const workService = new WorkService({
+      outputDirectory: harness.outputDirectory,
+      store: harness.store,
+      openFolder: async () => undefined,
+    });
+
+    const result = await harness.startImage(
+      { ...harness.request, batchCount: 1, seedMode: 'increment' },
+      { imageBatch: { id: 'favorite-batch', index: 1, total: 2 } },
+    );
+    try {
+      await waitingForCompletion.promise;
+      await waitForWork(harness.store, result.id, 'running');
+      workService.setFavorite(result.id, true);
+      expect(harness.store.getWork(result.id)?.metadata?.favorite).toBe(true);
+
+      allowStageUpdate.resolve();
+      await vi.waitFor(() =>
+        expect(harness.store.getWork(result.id)?.metadata?.execution).toMatchObject({
+          stage: 'executing',
+          queuePosition: 0,
+        }),
+      );
+      expect(harness.store.getWork(result.id)?.metadata?.favorite).toBe(true);
+
+      allowProgress.resolve();
+      await vi.waitFor(() =>
+        expect(harness.store.getWork(result.id)?.metadata?.progress).toEqual({
+          value: 4,
+          max: 30,
+        }),
+      );
+      expect(harness.store.getWork(result.id)?.metadata?.favorite).toBe(true);
+
+      allowCompletion.resolve();
+      const work = await waitForWork(harness.store, result.id, 'done');
+      expect(work.metadata).toMatchObject({
+        favorite: true,
+        modelId: 'qwen-image-2.1',
+        batchId: 'favorite-batch',
+        batchIndex: 1,
+        batchTotal: 2,
+        request: {
+          ...harness.request,
+          modelId: 'qwen-image-2.1',
+          batchCount: 1,
+          seedMode: 'increment',
+        },
+        progress: { value: 4, max: 30 },
+        execution: { stage: 'finalizing' },
+      });
+    } finally {
+      allowStageUpdate.resolve();
+      allowProgress.resolve();
+      allowCompletion.resolve();
+    }
+  });
+
   test('image writes batch metadata and settles the internal hook after the terminal event', async () => {
     const completionGate = deferred();
     const onSettled = vi.fn();
