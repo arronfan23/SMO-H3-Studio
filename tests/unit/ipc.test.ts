@@ -250,6 +250,10 @@ async function createHarness(overrides: Partial<IpcServices> = {}) {
   });
   const services: IpcServices = {
     startGeneration: async () => ({ id: 'injected-job' }),
+    cancelGeneration: (id) => id === undefined
+      ? jobCoordinator.cancelActive()
+      : jobCoordinator.cancel(id),
+    imageBatches: { isActive: false, state: null },
     speech: {
       getCapabilities: async () => ({
         speakers: ['Vivian'],
@@ -1427,6 +1431,87 @@ describe('main-process IPC handlers', () => {
       harness.invoke('jobs:start', request),
     ).resolves.toEqual({ id: 'image-job' });
     expect(startGeneration).toHaveBeenCalledWith(request);
+  });
+
+  test('accepts image batch options and rejects invalid counts, modes, and increment overflow', async () => {
+    const startGeneration = vi.fn(async () => ({ id: 'image-batch-job' }));
+    const harness = await createHarness({ startGeneration });
+    const request: ImageGenerationRequest = {
+      ...imageGenerationRequest,
+      batchCount: 20,
+      seedMode: 'random',
+    };
+
+    await expect(harness.invoke('jobs:start', request)).resolves.toEqual({
+      id: 'image-batch-job',
+    });
+    expect(startGeneration).toHaveBeenCalledWith(request);
+    for (const override of [
+      { batchCount: 0 },
+      { batchCount: 21 },
+      { batchCount: 1.5 },
+      { seedMode: 'sequence' },
+      {
+        seed: Number.MAX_SAFE_INTEGER - 1,
+        batchCount: 3,
+        seedMode: 'increment',
+      },
+    ]) {
+      await expect(harness.invoke('jobs:start', {
+        ...imageGenerationRequest,
+        ...override,
+      })).rejects.toThrow();
+    }
+    expect(startGeneration).toHaveBeenCalledTimes(1);
+  });
+
+  test('reports batch state and blocks generation, retry, and installs during an active batch', async () => {
+    const batch = {
+      batchId: 'batch-1',
+      current: 2,
+      total: 3,
+      completed: 1,
+      status: 'running',
+    } as const;
+    const startGeneration = vi.fn(async () => ({ id: 'unexpected' }));
+    const retryWork = vi.fn(async () => ({ id: 'unexpected-retry' }));
+    const componentInstall = vi.fn(async () => ({ ...speechComponentState }));
+    const modelInstall = vi.fn(async () => ({ ...imageModelState }));
+    const cancelGeneration = vi.fn(async () => undefined);
+    const harness = await createHarness({
+      startGeneration,
+      retryWork,
+      components: {
+        getState: () => ({ ...speechComponentState }),
+        restore: async () => ({ ...speechComponentState }),
+        install: componentInstall,
+        cancel: () => undefined,
+      },
+      imageModels: {
+        list: () => [],
+        getState: () => ({ ...imageModelState }),
+        install: modelInstall,
+        cancel: () => undefined,
+      },
+      imageBatches: { state: batch, isActive: true },
+      cancelGeneration,
+    } as unknown as Partial<IpcServices>);
+
+    await expect(harness.invoke('jobs:getState')).resolves.toEqual({
+      activeId: null,
+      batch,
+    });
+    await expect(harness.invoke('jobs:start', generationRequest)).rejects.toThrow(/generation/i);
+    await expect(harness.invoke('jobs:retry', { id: 'failed-work' })).rejects.toThrow(/generation/i);
+    await expect(harness.invoke('components:install', { id: 'speech' })).rejects.toThrow(/generation/i);
+    await expect(harness.invoke('imageModels:install', { modelId: 'krea2-turbo' })).rejects.toThrow(/generation/i);
+    expect(startGeneration).not.toHaveBeenCalled();
+    expect(retryWork).not.toHaveBeenCalled();
+    expect(componentInstall).not.toHaveBeenCalled();
+    expect(modelInstall).not.toHaveBeenCalled();
+
+    await harness.invoke('jobs:cancel', { id: 'batch-1' });
+    expect(cancelGeneration).toHaveBeenCalledWith('batch-1');
   });
 
   test('dispatches speech capabilities and component state, restore, install, and cancel', async () => {

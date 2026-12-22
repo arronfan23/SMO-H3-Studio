@@ -65,6 +65,8 @@ export interface ImageGenerationRequest {
   height: number;
   seed: number;
   steps: number;
+  batchCount?: number;
+  seedMode?: 'increment' | 'random';
   referenceImagePaths?: string[];
   retryOf?: string;
 }
@@ -142,6 +144,17 @@ export interface WorkExecutionState {
   queuePosition?: number;
 }
 
+export type ImageBatchStatus = 'running' | 'done' | 'failed' | 'cancelled';
+
+export interface ImageBatchState {
+  batchId: string;
+  current: number;
+  total: number;
+  completed: number;
+  status: ImageBatchStatus;
+  failedWorkId?: string;
+}
+
 export interface LongAudioSegmentPlanMetadata {
   index: number;
   startMs: number;
@@ -202,6 +215,10 @@ export interface WorkMetadata {
   [key: string]: unknown;
   /** Actual image model used for generation; absent on legacy works. */
   modelId?: ImageModelId;
+  /** Sequential image batch identity and one-based position. */
+  batchId?: string;
+  batchIndex?: number;
+  batchTotal?: number;
   /** Sanitized request snapshot kept for retry; written when the work is queued. */
   request?: GenerationRequest;
   /** Workflow identifier (frozen filename or explicit path) used for retry. */

@@ -5,7 +5,7 @@ import { JobStatus } from '../../src/renderer/JobStatus';
 import { WorkProgressBar } from '../../src/renderer/WorkProgressBar';
 import { WorksPage } from '../../src/renderer/WorksPage';
 import { readWorkExecution } from '../../src/renderer/ui';
-import type { SmoApi } from '../../src/shared/ipc';
+import type { JobState, SmoApi } from '../../src/shared/ipc';
 import type { Work, WorkExecutionState, WorkStatus } from '../../src/shared/types';
 
 interface Deferred<T> {
@@ -68,15 +68,105 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function exposeWorks(list: ReturnType<typeof vi.fn>): void {
+function exposeWorks(
+  list: ReturnType<typeof vi.fn>,
+  getState: ReturnType<typeof vi.fn> = vi.fn().mockResolvedValue({ activeId: null }),
+): void {
   window.smo = {
     works: { list, delete: vi.fn() },
-    jobs: { cancel: vi.fn() },
+    jobs: { cancel: vi.fn(), getState },
     files: { mediaUrl: vi.fn() },
   } as unknown as SmoApi;
 }
 
 describe('JobStatus polling lifecycle', () => {
+  test('continues polling a done first work until its image batch reaches the final item', async () => {
+    const { list, requests } = controlledWorks();
+    const states: JobState[] = [
+      {
+        activeId: null,
+        batch: {
+          batchId: 'batch-1', current: 1, total: 3, completed: 0, status: 'running',
+        },
+      },
+      {
+        activeId: 'job-2',
+        batch: {
+          batchId: 'batch-1', current: 2, total: 3, completed: 1, status: 'running',
+        },
+      },
+      {
+        activeId: null,
+        batch: {
+          batchId: 'batch-1', current: 3, total: 3, completed: 3, status: 'done',
+        },
+      },
+    ];
+    const getState = vi.fn()
+      .mockResolvedValueOnce(states[0])
+      .mockResolvedValueOnce(states[1])
+      .mockResolvedValue(states[2]);
+    exposeWorks(list, getState);
+    const view = render(<JobStatus jobId="job-1" allowCancel />);
+    const work = makeWork('done', {
+      batchId: 'batch-1', batchIndex: 1, batchTotal: 3,
+    });
+
+    requests[0].resolve([work]);
+    await flushPromises();
+    expect(screen.getByLabelText('当前批次进度')).toHaveTextContent('第 1 / 3 张');
+    expect(screen.getByLabelText('当前批次进度')).toHaveTextContent('已完成 0 张');
+    expect(screen.getByLabelText('当前批次进度')).toHaveTextContent('生成中');
+    expect(screen.getByRole('button', { name: '取消当前任务' })).toBeInTheDocument();
+    expect(vi.getTimerCount()).toBe(1);
+
+    await advanceTimers(400);
+    expect(list).toHaveBeenCalledTimes(2);
+    requests[1].resolve([work]);
+    await flushPromises();
+    expect(screen.getByLabelText('当前批次进度')).toHaveTextContent('第 2 / 3 张');
+    expect(screen.getByLabelText('当前批次进度')).toHaveTextContent('已完成 1 张');
+    expect(vi.getTimerCount()).toBe(1);
+
+    await advanceTimers(400);
+    requests[2].resolve([work]);
+    await flushPromises();
+    expect(screen.getByLabelText('当前批次进度')).toHaveTextContent('第 3 / 3 张');
+    expect(screen.getByLabelText('当前批次进度')).toHaveTextContent('已完成 3 张');
+    expect(screen.getByLabelText('当前批次进度')).toHaveTextContent('已完成');
+    expect(vi.getTimerCount()).toBe(0);
+
+    await advanceTimers(5_000);
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(getState).toHaveBeenCalledTimes(3);
+    view.unmount();
+  });
+
+  test.each([
+    { status: 'failed', text: '批次失败' },
+    { status: 'cancelled', text: '批次已取消' },
+  ] as const)('shows an explicit $status batch state', async ({ status, text }) => {
+    const { list, requests } = controlledWorks();
+    exposeWorks(list, vi.fn().mockResolvedValue({
+      activeId: null,
+      batch: {
+        batchId: 'batch-1', current: 2, total: 3, completed: 1, status,
+        ...(status === 'failed' ? { failedWorkId: 'job-2' } : {}),
+      },
+    }));
+    const view = render(<JobStatus jobId="job-1" />);
+
+    requests[0].resolve([makeWork(status === 'failed' ? 'failed' : 'done', {
+      batchId: 'batch-1', batchIndex: 1, batchTotal: 3,
+    })]);
+    await flushPromises();
+
+    expect(screen.getByLabelText('当前批次进度')).toHaveTextContent(text);
+    expect(screen.getByLabelText('当前批次进度')).toHaveTextContent('已完成 1 张');
+    expect(vi.getTimerCount()).toBe(0);
+    view.unmount();
+  });
+
   test('polls running work every 400ms and stops permanently after done', async () => {
     const { list, requests } = controlledWorks();
     exposeWorks(list);

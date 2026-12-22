@@ -350,6 +350,8 @@ describe('图像工作区', () => {
     });
     fireEvent.change(panel.getByLabelText('随机种子'), { target: { value: '456' } });
     fireEvent.change(panel.getByLabelText('采样步数'), { target: { value: '37' } });
+    fireEvent.change(panel.getByLabelText('生成数量'), { target: { value: '4' } });
+    fireEvent.change(panel.getByLabelText('种子方式'), { target: { value: 'random' } });
     fireEvent.click(panel.getByRole('tab', { name: '参考生图' }));
     await addReference(panel, referencePath);
     await loadFirstReference(panel, 1344, 768);
@@ -369,6 +371,8 @@ describe('图像工作区', () => {
     expect(panel.getByLabelText('当前模型')).toHaveValue('qwen-image-2.1');
     expect(panel.getByLabelText('随机种子')).toHaveValue(456);
     expect(panel.getByLabelText('采样步数')).toHaveValue(37);
+    expect(panel.getByLabelText('生成数量')).toHaveValue(4);
+    expect(panel.getByLabelText('种子方式')).toHaveValue('random');
     expect(panel.getByText('template-reference.png')).toBeInTheDocument();
     expect(smo.jobs.start).not.toHaveBeenCalled();
 
@@ -447,6 +451,8 @@ describe('图像工作区', () => {
       height: 768,
       seed: 42,
       steps: 25,
+      batchCount: 1,
+      seedMode: 'increment',
       referenceImagePaths: ['G:\\refs\\landscape.png'],
     }));
   });
@@ -730,6 +736,8 @@ describe('图像工作区', () => {
     expect(panel.getByLabelText('分辨率')).toBeDisabled();
     expect(panel.getByLabelText('随机种子')).toBeDisabled();
     expect(panel.getByRole('spinbutton', { name: '采样步数' })).toBeDisabled();
+    expect(panel.getByLabelText('生成数量')).toBeDisabled();
+    expect(panel.getByLabelText('种子方式')).toBeDisabled();
     fireEvent.change(panel.getByLabelText('图像提示词'), {
       target: { value: 'busy 参考图草稿' },
     });
@@ -973,6 +981,12 @@ describe('图像工作区', () => {
     )).toBe(true);
     expect(panel.getByLabelText('随机种子')).toHaveValue(42);
     expect(panel.getByRole('spinbutton', { name: '采样步数' })).toHaveValue(25);
+    expect(panel.getByLabelText('生成数量')).toHaveValue(1);
+    expect(panel.getByLabelText('种子方式')).toHaveValue('increment');
+    expect(within(panel.getByLabelText('种子方式')).getByRole('option', { name: '递增' }))
+      .toBeInTheDocument();
+    expect(within(panel.getByLabelText('种子方式')).getByRole('option', { name: '随机' }))
+      .toBeInTheDocument();
     expect(panel.queryByText(/AI 润色|图片编辑|参考人物|当前模特/)).not.toBeInTheDocument();
     expect(panel.queryByRole('group', { name: '参考图拖放区' })).not.toBeInTheDocument();
     expect(panel.queryByLabelText('H3 模型')).not.toBeInTheDocument();
@@ -1001,7 +1015,7 @@ describe('图像工作区', () => {
     expect(input).toHaveValue(30);
   });
 
-  test('图像 jobs:start 包含提示词、实际宽高、种子和直接输入的步数并刷新 busy', async () => {
+  test('图像 jobs:start 包含批次参数、实际宽高、种子和步数并刷新 busy', async () => {
     smo.jobs.getState.mockImplementation(async () => ({
       activeId: smo.jobs.start.mock.calls.length > 0 ? 'image-job-1' : null,
     }));
@@ -1019,6 +1033,8 @@ describe('图像工作区', () => {
     fireEvent.change(panel.getByRole('spinbutton', { name: '采样步数' }), {
       target: { value: '30' },
     });
+    fireEvent.change(panel.getByLabelText('生成数量'), { target: { value: '3' } });
+    fireEvent.change(panel.getByLabelText('种子方式'), { target: { value: 'random' } });
     fireEvent.click(panel.getByRole('button', { name: '生成图像' }));
 
     await waitFor(() =>
@@ -1030,6 +1046,8 @@ describe('图像工作区', () => {
         height: 768,
         seed: 123456,
         steps: 30,
+        batchCount: 3,
+        seedMode: 'random',
         referenceImagePaths: [],
       }),
     );
@@ -1134,6 +1152,8 @@ describe('图像工作区', () => {
     expect(panel.getByLabelText('分辨率')).toBeDisabled();
     expect(panel.getByLabelText('随机种子')).toBeDisabled();
     expect(panel.getByRole('spinbutton', { name: '采样步数' })).toBeDisabled();
+    expect(panel.getByLabelText('生成数量')).toBeDisabled();
+    expect(panel.getByLabelText('种子方式')).toBeDisabled();
     expect(panel.getByRole('button', { name: '增加步数' })).toBeDisabled();
     expect(panel.getByRole('button', { name: '减少步数' })).toBeDisabled();
 
@@ -1200,6 +1220,21 @@ describe('图像工作区', () => {
     fireEvent.click(panel.getByRole('button', { name: '生成图像' }));
 
     expect(await panel.findByRole('alert')).toHaveTextContent(/采样步数.*1.*100.*整数/);
+    expect(smo.jobs.start).not.toHaveBeenCalled();
+  });
+
+  test.each([0, 21, 1.5])('图像生成数量 %s 非法时显示错误且不提交', async (batchCount) => {
+    const { panel } = await renderImage();
+    await waitForImageReady();
+    fireEvent.change(panel.getByLabelText('图像提示词'), {
+      target: { value: '非法生成数量不能提交' },
+    });
+    fireEvent.change(panel.getByLabelText('生成数量'), {
+      target: { value: String(batchCount) },
+    });
+    fireEvent.click(panel.getByRole('button', { name: '生成图像' }));
+
+    expect(await panel.findByRole('alert')).toHaveTextContent(/生成数量.*1.*20.*整数/);
     expect(smo.jobs.start).not.toHaveBeenCalled();
   });
 });

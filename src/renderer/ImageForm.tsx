@@ -71,6 +71,8 @@ export function ImageForm({
   );
   const [seed, setSeed] = useState<number>(DEFAULT_IMAGE_OPTIONS.seed);
   const [steps, setSteps] = useState<number>(DEFAULT_IMAGE_OPTIONS.steps);
+  const [batchCount, setBatchCount] = useState(1);
+  const [seedMode, setSeedMode] = useState<'increment' | 'random'>('increment');
   const [modelId, setModelId] = useState<ImageModelId>('qwen-image-2.1');
   const stepsCustomizedRef = useRef(false);
   const [submitting, setSubmitting] = useState(false);
@@ -220,6 +222,17 @@ export function ImageForm({
       setError('采样步数必须是 1–100 之间的整数。');
       return;
     }
+    if (!Number.isInteger(batchCount) || batchCount < 1 || batchCount > 20) {
+      setError('生成数量必须是 1–20 之间的整数。');
+      return;
+    }
+    if (
+      seedMode === 'increment' &&
+      seed > Number.MAX_SAFE_INTEGER - (batchCount - 1)
+    ) {
+      setError('递增种子会超出非负安全整数范围，请减少数量或调整种子。');
+      return;
+    }
 
     const resolution = imageMode === 'reference'
       ? referenceResolution
@@ -248,6 +261,8 @@ export function ImageForm({
         height,
         seed,
         steps,
+        batchCount,
+        seedMode,
         referenceImagePaths: imageMode === 'reference' ? [...referenceImagePaths] : [],
       });
       if (!mountedRef.current) {
@@ -548,6 +563,36 @@ export function ImageForm({
             disabled={submitting || busy}
             onChange={changeSteps}
           />
+        </div>
+
+        <div className="form-row image-parameter-row studio-parameter-grid">
+          <div className="field">
+            <label htmlFor="image-batch-count">生成数量</label>
+            <input
+              id="image-batch-count"
+              type="number"
+              min={1}
+              max={20}
+              step={1}
+              value={Number.isNaN(batchCount) ? '' : batchCount}
+              disabled={submitting || busy}
+              onChange={(event) => setBatchCount(event.target.valueAsNumber)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="image-seed-mode">种子方式</label>
+            <select
+              id="image-seed-mode"
+              value={seedMode}
+              disabled={submitting || busy}
+              onChange={(event) =>
+                setSeedMode(event.target.value as 'increment' | 'random')
+              }
+            >
+              <option value="increment">递增</option>
+              <option value="random">随机</option>
+            </select>
+          </div>
         </div>
 
         {busy && !submitting && (

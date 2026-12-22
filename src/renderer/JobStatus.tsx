@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
-import type { Work, WorkStatus } from '../shared/types';
+import type { ImageBatchState, Work, WorkStatus } from '../shared/types';
 import { errorMessage, readWorkExecution, readWorkProgress, WORK_STATUS_TEXT } from './ui';
 import { WorkProgressBar } from './WorkProgressBar';
 
@@ -9,8 +9,16 @@ const POLL_INTERVAL_MS = 400;
 interface JobSnapshot {
   jobId: string;
   work: Work | null;
+  batch: ImageBatchState | null;
   refreshError: string | null;
 }
+
+const BATCH_STATUS_TEXT: Record<ImageBatchState['status'], string> = {
+  running: '批次生成中',
+  done: '批次已完成',
+  failed: '批次失败',
+  cancelled: '批次已取消',
+};
 
 export function StatusBadge({ status }: { status: WorkStatus }) {
   return <span className={`status-badge status-${status}`}>{WORK_STATUS_TEXT[status]}</span>;
@@ -44,7 +52,25 @@ export function JobStatus({
           return;
         }
         work = works.find((candidate) => candidate.id === jobId) ?? null;
-        setSnapshot({ jobId, work, refreshError: null });
+        const batchId = work?.metadata?.batchId;
+        const jobState = typeof batchId === 'string'
+          ? await window.smo.jobs.getState()
+          : null;
+        if (!mounted) {
+          return;
+        }
+        const batch = jobState?.batch !== undefined && jobState.batch.batchId === batchId
+          ? jobState.batch
+          : null;
+        setSnapshot({ jobId, work, batch, refreshError: null });
+        if (
+          mounted && (
+            (work?.status !== 'done' && work?.status !== 'failed') ||
+            batch?.status === 'running'
+          )
+        ) {
+          timer = setTimeout(() => void refresh(), POLL_INTERVAL_MS);
+        }
       } catch (error) {
         if (!mounted) {
           return;
@@ -52,11 +78,9 @@ export function JobStatus({
         setSnapshot((current) => ({
           jobId,
           work: current?.jobId === jobId ? current.work : null,
+          batch: current?.jobId === jobId ? current.batch : null,
           refreshError: errorMessage(error),
         }));
-      }
-
-      if (mounted && work?.status !== 'done' && work?.status !== 'failed') {
         timer = setTimeout(() => void refresh(), POLL_INTERVAL_MS);
       }
     };
@@ -75,6 +99,7 @@ export function JobStatus({
   }
   const current = snapshot?.jobId === jobId ? snapshot : null;
   const status = current?.work?.status ?? 'pending';
+  const batch = current?.batch ?? null;
 
   const cancel = async (): Promise<void> => {
     setCanceling(true);
@@ -104,12 +129,24 @@ export function JobStatus({
         createdAt={current?.work?.createdAt}
         label={`生成进度 ${jobId}`}
       />
+      {batch && (
+        <div
+          className={`image-batch-progress image-batch-${batch.status}`}
+          role="status"
+          aria-label="当前批次进度"
+        >
+          <span>第 {batch.current} / {batch.total} 张</span>
+          <span>{BATCH_STATUS_TEXT[batch.status]} · 已完成 {batch.completed} 张</span>
+        </div>
+      )}
       {current?.work?.error && <p className="form-error" role="alert">{current.work.error}</p>}
       {current?.refreshError && (
         <p className="form-error" role="alert">状态更新失败：{current.refreshError}</p>
       )}
       {cancelError && <p className="form-error" role="alert">取消失败：{cancelError}</p>}
-      {allowCancel && (status === 'pending' || status === 'running') && (
+      {allowCancel && (
+        status === 'pending' || status === 'running' || batch?.status === 'running'
+      ) && (
         <button className="button button-secondary" type="button" onClick={() => void cancel()} disabled={canceling}>
           <X size={16} aria-hidden="true" />
           {canceling ? '正在取消…' : '取消当前任务'}

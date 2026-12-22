@@ -2,11 +2,7 @@ import { act, cleanup, renderHook } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { useActiveJob } from '../../src/renderer/useActiveJob';
-import type { SmoApi } from '../../src/shared/ipc';
-
-interface JobState {
-  activeId: string | null;
-}
+import type { JobState, SmoApi } from '../../src/shared/ipc';
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -85,6 +81,41 @@ afterEach(() => {
 });
 
 describe('useActiveJob', () => {
+  test('exposes batch state and stays busy between items until the batch is terminal', async () => {
+    const runningBatch = {
+      batchId: 'batch-1',
+      current: 2,
+      total: 3,
+      completed: 1,
+      status: 'running',
+    } as const;
+    const getState = vi.fn().mockResolvedValue({
+      activeId: null,
+      batch: runningBatch,
+    });
+    exposeGetState(getState);
+    const { result } = renderHook(() => useActiveJob());
+    await flushPromises();
+
+    expect(result.current).toMatchObject({
+      activeId: null,
+      batch: runningBatch,
+      busy: true,
+    });
+
+    for (const status of ['done', 'failed', 'cancelled'] as const) {
+      getState.mockResolvedValueOnce({
+        activeId: null,
+        batch: { ...runningBatch, status },
+      });
+      await act(async () => {
+        expect(await result.current.refresh()).toBe(true);
+      });
+      expect(result.current.batch?.status).toBe(status);
+      expect(result.current.busy).toBe(false);
+    }
+  });
+
   test('polls every 500ms and exposes activeId, busy, and refresh', async () => {
     const getState = vi.fn().mockResolvedValue({ activeId: null });
     exposeGetState(getState);

@@ -12,6 +12,7 @@ import type { FileSanmaoConfigStore } from './sanmao-config';
 import type { Store } from './store';
 import type { MediaComponentService } from './media-components';
 import type { ImageModelService } from './image-model-service';
+import type { ImageBatchCoordinator } from './image-batch';
 import type { MediaAssetService } from './media-assets';
 import type { PromptTemplateStore } from './prompt-templates';
 import {
@@ -62,6 +63,8 @@ export interface IpcServices {
     JobCoordinator,
     'activeCount' | 'activeId' | 'cancel' | 'cancelActive'
   >;
+  imageBatches: Pick<ImageBatchCoordinator, 'isActive' | 'state'>;
+  cancelGeneration: (id?: string) => Promise<void>;
   speech: {
     getCapabilities: (speechMode: SpeechMode) => Promise<SpeechCapabilities>;
   };
@@ -138,6 +141,12 @@ const electronIpcRegistry: IpcHandlerRegistry = {
   },
 };
 
+function assertGenerationInactive(services: IpcServices): void {
+  if (services.jobCoordinator.activeCount > 0 || services.imageBatches.isActive) {
+    throw new Error('Another generation is already running');
+  }
+}
+
 async function dispatch(
   request: IpcRequest,
   services: IpcServices,
@@ -149,18 +158,20 @@ async function dispatch(
         ? process.env.npm_package_version ?? electronApp.getVersion()
         : electronApp.getVersion();
     case 'jobs:start':
+      assertGenerationInactive(services);
       return services.startGeneration(request.payload);
     case 'jobs:retry':
+      assertGenerationInactive(services);
       return services.retryWork(request.payload.id);
     case 'jobs:cancel':
-      if (request.payload.id === undefined) {
-        await services.jobCoordinator.cancelActive();
-      } else {
-        await services.jobCoordinator.cancel(request.payload.id);
-      }
+      await services.cancelGeneration(request.payload.id);
       return undefined;
     case 'jobs:getState':
-      return { activeId: services.jobCoordinator.activeId };
+      const batch = services.imageBatches.state;
+      return {
+        activeId: services.jobCoordinator.activeId,
+        ...(batch === null ? {} : { batch }),
+      };
     case 'speech:getCapabilities':
       return services.speech.getCapabilities(request.payload.speechMode);
     case 'components:getState':
@@ -168,11 +179,7 @@ async function dispatch(
     case 'components:restore':
       return services.components.restore(request.payload.id);
     case 'components:install':
-      if (services.jobCoordinator.activeCount > 0) {
-        throw new Error(
-          'Cannot install a component while another generation is running',
-        );
-      }
+      assertGenerationInactive(services);
       return services.components.install(request.payload.id);
     case 'components:cancel':
       services.components.cancel(request.payload.id);
@@ -182,11 +189,7 @@ async function dispatch(
     case 'imageModels:getState':
       return services.imageModels.getState(request.payload.modelId);
     case 'imageModels:install':
-      if (services.jobCoordinator.activeCount > 0) {
-        throw new Error(
-          'Cannot install an image model while another generation is running',
-        );
-      }
+      assertGenerationInactive(services);
       return services.imageModels.install(request.payload.modelId);
     case 'imageModels:cancel':
       services.imageModels.cancel(request.payload.modelId);

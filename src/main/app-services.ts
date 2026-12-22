@@ -24,7 +24,11 @@ import {
 import { EnvironmentStore, resolveEnvironmentPaths } from './environment-store';
 import { FileService, type FileDialog } from './files';
 import { createGenerationHandler, createRetryHandler } from './generation';
-import { createImageGenerationHandler } from './image-generation';
+import {
+  createImageGenerationHandler,
+  type ImageGenerationHandler,
+} from './image-generation';
+import { ImageBatchCoordinator } from './image-batch';
 import { createSpeechGenerationHandler } from './speech-generation';
 import { SpeechProcessManager } from './speech-process';
 import { SpeechRuntime } from './speech-runtime';
@@ -68,6 +72,7 @@ export const DEFAULT_COMFYUI_BASE_URL = 'http://127.0.0.1:8188';
 
 export interface AppServices extends IpcServices {
   imageModels: ImageModelService;
+  imageBatches: ImageBatchCoordinator;
   assets: MediaAssetService;
   store: Store;
   llmConfig: FileLlmConfigStore;
@@ -86,6 +91,7 @@ export interface AppServicesOptions {
   comfyBaseUrl?: string;
   generationHandler?: GenerationHandler;
   videoGenerationHandler?: GenerationHandler;
+  imageGenerationHandler?: ImageGenerationHandler;
   errorReporter?: JobEventErrorHandler;
   fileDialog?: FileDialog;
   mediaProtocol?: MediaProtocolRegistrar;
@@ -550,6 +556,7 @@ export async function createAppServices(
   let recordings: RecordingService | undefined;
   let mediaComponents: MediaComponentService | undefined;
   let imageModels: ImageModelService | undefined;
+  let imageBatches: ImageBatchCoordinator | undefined;
   let speechRuntime: SpeechRuntime | undefined;
   let speechProcess: SpeechProcessManager | undefined;
   let sanmao: SanmaoService | undefined;
@@ -811,6 +818,17 @@ export async function createAppServices(
       const { modelId: _modelId, ...legacyState } = state;
       return legacyState;
     };
+    const assertGenerationInactive = (): void => {
+      if (jobCoordinator!.activeCount > 0 || imageBatches?.isActive) {
+        throw new Error('Another generation is already running');
+      }
+    };
+    // Keep the service instance and its adapter flights visible to legacy callers.
+    const installImageModel = imageModels.install.bind(imageModels);
+    imageModels.install = async (modelId) => {
+      assertGenerationInactive();
+      return installImageModel(modelId);
+    };
     // Legacy Qwen calls must share ImageModelService's flight registry.
     // The wrapper retains the raw media service, so this cannot recurse.
     const components: IpcServices['components'] = {
@@ -822,10 +840,12 @@ export async function createAppServices(
         id === 'image'
           ? imageModels!.restore('qwen-image-2.1').then(legacyQwenState)
           : mediaComponents!.restore(id),
-      install: (id) =>
-        id === 'image'
+      install: async (id) => {
+        assertGenerationInactive();
+        return id === 'image'
           ? imageModels!.install('qwen-image-2.1').then(legacyQwenState)
-          : mediaComponents!.install(id),
+          : mediaComponents!.install(id);
+      },
       cancel: (id) => {
         if (id === 'image') imageModels!.cancel('qwen-image-2.1');
         else mediaComponents!.cancel(id);
@@ -855,17 +875,22 @@ export async function createAppServices(
       }
       return state;
     };
-    const startImageGeneration = createImageGenerationHandler({
-      store,
-      comfy,
-      mediaComponents,
-      imageModels,
-      mediaRegistry,
+    const startImageGeneration = options.imageGenerationHandler ??
+      createImageGenerationHandler({
+        store,
+        comfy,
+        mediaComponents,
+        imageModels,
+        mediaRegistry,
+        jobCoordinator,
+        workflowsDirectory: defaultWorkflowsDirectory(),
+        outputDirectory,
+        uploadsDirectory: join(dataDirectory, 'uploads'),
+        ensureReady: () => activeComfyProcess!.ensureReady(),
+      });
+    imageBatches = new ImageBatchCoordinator({
+      startImage: startImageGeneration,
       jobCoordinator,
-      workflowsDirectory: defaultWorkflowsDirectory(),
-      outputDirectory,
-      uploadsDirectory: join(dataDirectory, 'uploads'),
-      ensureReady: () => activeComfyProcess!.ensureReady(),
     });
     speechRuntime = new SpeechRuntime({
       modelDirectory: speechModelDirectory,
@@ -937,12 +962,21 @@ export async function createAppServices(
     });
     const startGeneration: GenerationHandler =
       options.generationHandler ??
-      ((request, executionOptions) =>
-        request.mode === 'speech'
-          ? startSpeechGeneration(request)
-          : request.mode === 'image'
-            ? startImageGeneration(request, executionOptions)
-          : startVideoGeneration(request, executionOptions));
+      (async (request, executionOptions) => {
+        assertGenerationInactive();
+        if (request.mode === 'speech') return startSpeechGeneration(request);
+        if (request.mode === 'image') {
+          const useBatch = request.retryOf === undefined && (
+            request.batchCount !== undefined || request.seedMode !== undefined
+          );
+          if (useBatch) {
+            const started = await imageBatches!.start(request, executionOptions);
+            return { id: started.id };
+          }
+          return startImageGeneration(request, executionOptions);
+        }
+        return startVideoGeneration(request, executionOptions);
+      });
 
     const retryWork = createRetryHandler({
       store,
@@ -973,6 +1007,8 @@ export async function createAppServices(
     return {
       startGeneration,
       retryWork,
+      cancelGeneration: (id) => imageBatches!.cancel(id),
+      imageBatches,
       deleteWork: (id) => workService.deleteWork(id),
       jobCoordinator,
       llm,
@@ -1046,7 +1082,7 @@ export async function createAppServices(
           await attempt('environment-setup', async () => {
             await setup.cancel();
           });
-          const jobsCleanup = runCleanupStep('jobs', () => jobCoordinator!.close());
+          const jobsCleanup = runCleanupStep('jobs', () => imageBatches!.close());
           await attempt('jobs', () => jobsCleanup);
           await attempt('media-assets', () => assets.close());
           await attempt('speech-runtime', () => speechRuntime!.close());
@@ -1083,7 +1119,8 @@ export async function createAppServices(
   } catch (error) {
     await recordings?.close();
     await environmentSetup?.cancel().catch(() => undefined);
-    await jobCoordinator?.close();
+    if (imageBatches) await imageBatches.close();
+    else await jobCoordinator?.close();
     await speechRuntime?.close().catch(() => undefined);
     await speechProcess?.close().catch(() => undefined);
     sanmao?.close();

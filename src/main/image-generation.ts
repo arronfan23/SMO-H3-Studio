@@ -110,6 +110,20 @@ export function validateImageGenerationRequest(
   if (!Number.isSafeInteger(request.seed) || request.seed < 0) {
     throw new Error('Image seed must be a non-negative safe integer');
   }
+  const batchCount = request.batchCount ?? 1;
+  if (!Number.isInteger(batchCount) || batchCount < 1 || batchCount > 20) {
+    throw new Error('batchCount must be an integer from 1 to 20');
+  }
+  const seedMode = request.seedMode ?? 'increment';
+  if (seedMode !== 'increment' && seedMode !== 'random') {
+    throw new Error('seedMode must be increment or random');
+  }
+  if (
+    seedMode === 'increment' &&
+    request.seed > Number.MAX_SAFE_INTEGER - (batchCount - 1)
+  ) {
+    throw new Error('Image seed increment exceeds the maximum safe integer');
+  }
   if (!Number.isInteger(request.steps) || request.steps < 1 || request.steps > 100) {
     throw new Error('Image steps must be an integer from 1 to 100');
   }
@@ -155,6 +169,8 @@ function sanitizeRequest(
   if (input.referenceImagePaths !== undefined) {
     request.referenceImagePaths = [...input.referenceImagePaths];
   }
+  if (input.batchCount !== undefined) request.batchCount = input.batchCount;
+  if (input.seedMode !== undefined) request.seedMode = input.seedMode;
   return request;
 }
 
@@ -439,6 +455,13 @@ export function createImageGenerationHandler(
       modelId,
       request,
       workflowVersion,
+      ...(executionOptions.imageBatch === undefined
+        ? {}
+        : {
+            batchId: executionOptions.imageBatch.id,
+            batchIndex: executionOptions.imageBatch.index,
+            batchTotal: executionOptions.imageBatch.total,
+          }),
       ...(originalRetryOf === undefined ? {} : { retryOf: originalRetryOf }),
     };
     const nowIso = (): string => new Date().toISOString();
@@ -704,6 +727,10 @@ export function createImageGenerationHandler(
             await interruptIfRequested();
           },
         })
+        .then(
+          () => executionOptions.onSettled?.(),
+          (error: unknown) => executionOptions.onSettled?.(error),
+        )
         .catch(() => undefined);
       return { id: workId };
     } catch (error) {

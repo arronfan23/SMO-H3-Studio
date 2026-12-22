@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ImageBatchState } from '../shared/types';
 
 const POLL_INTERVAL_MS = 500;
 
 export function useActiveJob(): {
   activeId: string | null;
+  batch: ImageBatchState | null;
   busy: boolean;
   syncRevision: number;
   refresh: () => Promise<boolean>;
 } {
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [batch, setBatch] = useState<ImageBatchState | null>(null);
   const [syncRevision, setSyncRevision] = useState(0);
   const mountedRef = useRef(false);
   const lifecycleRef = useRef(0);
@@ -26,6 +29,7 @@ export function useActiveJob(): {
         !document.hidden
       ) {
         setActiveId(state.activeId);
+        setBatch(state.batch ?? null);
         setSyncRevision((current) => current + 1);
         return true;
       }
@@ -68,5 +72,11 @@ export function useActiveJob(): {
     };
   }, [refresh]);
 
-  return { activeId, busy: activeId !== null, syncRevision, refresh };
+  return {
+    activeId,
+    batch,
+    busy: activeId !== null || batch?.status === 'running',
+    syncRevision,
+    refresh,
+  };
 }

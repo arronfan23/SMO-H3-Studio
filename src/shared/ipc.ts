@@ -24,6 +24,7 @@ import type {
   HardwareInfo,
   HardwareProfile,
   HardwareRecommendationInput,
+  ImageBatchState,
   ImageGenerationRequest,
   SpeechCapabilities,
   SpeechGenerationRequest,
@@ -335,10 +336,24 @@ const imageGenerationRequestSchema = z
     height: imageDimensionSchema,
     seed: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
     steps: z.number().int().min(1).max(100),
+    batchCount: z.number().int().min(1).max(20).optional(),
+    seedMode: z.enum(['increment', 'random']).optional(),
     referenceImagePaths: z.array(nonEmptyString).max(4).default([]),
     retryOf: nonEmptyString.optional(),
   })
-  .strict() satisfies z.ZodType<ImageGenerationRequest>;
+  .strict()
+  .superRefine((request, context) => {
+    if (
+      (request.seedMode ?? 'increment') === 'increment' &&
+      request.seed > Number.MAX_SAFE_INTEGER - ((request.batchCount ?? 1) - 1)
+    ) {
+      context.addIssue({
+        code: 'custom',
+        path: ['seed'],
+        message: 'Image seed increment exceeds the maximum safe integer',
+      });
+    }
+  }) satisfies z.ZodType<ImageGenerationRequest>;
 
 const generationRequestSchema = z.union([
   videoGenerationRequestSchema,
@@ -643,6 +658,7 @@ export interface PolishResult {
 
 export interface JobState {
   activeId: string | null;
+  batch?: ImageBatchState;
 }
 
 export interface ComfyHealth {

@@ -52,6 +52,9 @@ import type {
 
 export interface GenerationExecutionOptions {
   workflowPath?: string;
+  /** Main-process-only metadata and terminal notification for image batches. */
+  imageBatch?: { id: string; index: number; total: number };
+  onSettled?: (error?: unknown) => void;
 }
 
 export type GenerationHandler = (

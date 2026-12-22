@@ -18,6 +18,7 @@ import { ComfyClient as ComfyClientClass } from '../../src/main/comfy';
 import { ComfyProcessManager } from '../../src/main/comfy-process';
 import {
   createRetryHandler,
+  type GenerationExecutionOptions,
   type GenerationHandler,
 } from '../../src/main/generation';
 import { HardwareWorkflowStore } from '../../src/main/hardware-workflows';
@@ -25,7 +26,7 @@ import {
   createImageGenerationHandler,
   type ImageGenerationHandlerOptions,
 } from '../../src/main/image-generation';
-import type { ImageModelService } from '../../src/main/image-model-service';
+import { ImageModelService } from '../../src/main/image-model-service';
 import type { ImageWorkflowGraph } from '../../src/main/image-workflow';
 import { JobCoordinator, type JobEvent } from '../../src/main/jobs';
 import { MediaComponentService } from '../../src/main/media-components';
@@ -457,11 +458,20 @@ describe('image generation validation and submission', () => {
     { seed: -1 },
     { steps: 0 },
     { steps: 101 },
+    { batchCount: 0 },
+    { batchCount: 21 },
+    { batchCount: 1.5 },
+    { seedMode: 'sequence' as never },
+    {
+      seed: Number.MAX_SAFE_INTEGER - 1,
+      batchCount: 3,
+      seedMode: 'increment',
+    },
   ])('image rejects invalid request fields without creating a work: %j', async (override) => {
     const harness = await createHarness();
 
     await expect(
-      harness.startImage({ ...harness.request, ...override }),
+      harness.startImage({ ...harness.request, ...override } as ImageGenerationRequest),
     ).rejects.toThrow();
 
     expect(harness.store.listWorks()).toEqual([]);
@@ -1029,6 +1039,36 @@ describe('image output safety', () => {
 });
 
 describe('image progress, completion, and cancellation', () => {
+  test('image writes batch metadata and settles the internal hook after the terminal event', async () => {
+    const completionGate = deferred();
+    const onSettled = vi.fn();
+    const harness = await createHarness();
+    harness.comfy.completionGate = completionGate;
+
+    const result = await harness.startImage(
+      { ...harness.request, batchCount: 1, seedMode: 'increment' },
+      {
+        imageBatch: { id: 'batch-1', index: 2, total: 3 },
+        onSettled,
+      },
+    );
+
+    expect(onSettled).not.toHaveBeenCalled();
+    expect(harness.store.getWork(result.id)?.metadata).toMatchObject({
+      batchId: 'batch-1',
+      batchIndex: 2,
+      batchTotal: 3,
+      modelId: 'qwen-image-2.1',
+      workflowVersion: 'qwen-image-2-1.json',
+      request: { batchCount: 1, seedMode: 'increment' },
+    });
+
+    completionGate.resolve();
+    await waitForWork(harness.store, result.id, 'done');
+    await vi.waitFor(() => expect(onSettled).toHaveBeenCalledTimes(1));
+    expect(onSettled.mock.calls[0]).toEqual([]);
+  });
+
   test('image cancellation before reference upload neither uploads nor leaves staging', async () => {
     const copyStarted = deferred();
     const copyGate = deferred();
@@ -1608,6 +1648,204 @@ describe('image retry and single-job coordination', () => {
 });
 
 describe('image AppServices assembly', () => {
+  test('retries one batch item with its stored seed without starting a new batch', async () => {
+    const dataDirectory = await mkdtemp(join(tmpdir(), 'smo-image-batch-retry-'));
+    const startImage = vi.fn(async () => ({ id: 'single-retry-work' }));
+    const services = await createAppServices({
+      dataDirectory,
+      imageGenerationHandler: startImage,
+    });
+    cleanups.push(async () => {
+      await services.close();
+      await rm(dataDirectory, { recursive: true, force: true });
+    });
+    const storedRequest: ImageGenerationRequest = {
+      mode: 'image',
+      modelId: 'krea2-turbo',
+      prompt: '只重试失败的这一张',
+      width: 1024,
+      height: 1024,
+      seed: Number.MAX_SAFE_INTEGER,
+      steps: 8,
+      batchCount: 1,
+      seedMode: 'increment',
+    };
+    const original = services.store.addWork({
+      id: 'failed-batch-member',
+      avatarId: null,
+      mode: 'image',
+      outputPath: null,
+      status: 'failed',
+      metadata: {
+        batchId: 'original-batch',
+        batchIndex: 2,
+        batchTotal: 3,
+        modelId: 'krea2-turbo',
+        workflowVersion: 'krea2-turbo.json',
+        request: storedRequest,
+      },
+    });
+
+    await expect(services.retryWork(original.id)).resolves.toEqual({
+      id: 'single-retry-work',
+    });
+
+    expect(startImage).toHaveBeenCalledTimes(1);
+    expect(startImage).toHaveBeenCalledWith(
+      { ...storedRequest, retryOf: original.id },
+      { workflowPath: 'krea2-turbo.json' },
+    );
+    expect(services.imageBatches.state).toBeNull();
+    expect(services.imageBatches.completion).toBeNull();
+  });
+
+  test('keeps generation, retry, and installs blocked throughout a batch with no active Comfy job', async () => {
+    const dataDirectory = await mkdtemp(join(tmpdir(), 'smo-image-batch-services-'));
+    const settlements: Array<(error?: unknown) => void> = [];
+    const startImage = vi.fn(async (
+      _request: ImageGenerationRequest,
+      options?: GenerationExecutionOptions,
+    ) => {
+      if (options?.onSettled === undefined) {
+        throw new Error('Batch item is missing its settlement hook');
+      }
+      settlements.push(options.onSettled);
+      return { id: `batch-work-${settlements.length}` };
+    });
+    const videoGenerationHandler = vi.fn(async () => ({ id: 'unexpected-video' }));
+    const componentInstall = vi.spyOn(MediaComponentService.prototype, 'install')
+      .mockResolvedValue({
+        id: 'speech',
+        status: 'ready',
+        downloadedBytes: 100,
+        totalBytes: 100,
+        currentFile: null,
+        error: null,
+        active: false,
+      });
+    const modelInstall = vi.spyOn(ImageModelService.prototype, 'install')
+      .mockResolvedValue({
+        id: 'image',
+        modelId: 'krea2-turbo',
+        status: 'ready',
+        downloadedBytes: 100,
+        totalBytes: 100,
+        currentFile: null,
+        error: null,
+        active: false,
+      });
+    // These fakes also keep the pre-implementation legacy path offline.
+    let submitted: ImageWorkflowGraph | undefined;
+    vi.spyOn(ComfyProcessManager.prototype, 'ensureReady')
+      .mockResolvedValue({ system: {}, devices: [] });
+    vi.spyOn(ComfyClientClass.prototype, 'submit').mockImplementation(
+      async (graph) => {
+        submitted = structuredClone(graph) as ImageWorkflowGraph;
+        return { prompt_id: 'offline-batch-prompt', number: 1, node_errors: {} };
+      },
+    );
+    vi.spyOn(ComfyClientClass.prototype, 'waitForCompletion').mockResolvedValue();
+    vi.spyOn(ComfyClientClass.prototype, 'history').mockImplementation(async () => {
+      const prefix = String(submitted!['461'].inputs.filename_prefix);
+      return [pngOutput(prefix.slice(prefix.lastIndexOf('/') + 1))];
+    });
+    vi.spyOn(ImageModelService.prototype, 'getState').mockImplementation(
+      (modelId) => ({
+        id: 'image',
+        modelId,
+        status: 'ready',
+        downloadedBytes: 100,
+        totalBytes: 100,
+        currentFile: null,
+        error: null,
+        active: false,
+      }),
+    );
+    const services = await createAppServices({
+      dataDirectory,
+      imageGenerationHandler: startImage,
+      videoGenerationHandler,
+    });
+    cleanups.push(async () => {
+      for (let attempt = 0; attempt < 3 && services.imageBatches?.isActive; attempt += 1) {
+        for (const settle of settlements) settle();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      await services.close();
+      await rm(dataDirectory, { recursive: true, force: true });
+    });
+    const failedWork = services.store.addWork({
+      id: 'failed-batch-item',
+      avatarId: null,
+      mode: 'image',
+      outputPath: null,
+      status: 'failed',
+      metadata: {
+        workflowVersion: 'qwen-image-2-1.json',
+        request: {
+          mode: 'image',
+          prompt: '单项重试',
+          width: 1024,
+          height: 1024,
+          seed: 44,
+          steps: 8,
+          batchCount: 1,
+          seedMode: 'increment',
+        },
+      },
+    });
+
+    const started = await services.startGeneration({
+      mode: 'image',
+      prompt: '应用服务批次门禁',
+      width: 1024,
+      height: 1024,
+      seed: 42,
+      steps: 8,
+      batchCount: 2,
+      seedMode: 'increment',
+    });
+
+    expect(started).toEqual({ id: 'batch-work-1' });
+    expect(startImage).toHaveBeenCalledTimes(1);
+    expect(services.jobCoordinator.activeCount).toBe(0);
+    const videoRequest = {
+      mode: 'text' as const,
+      avatarId: null,
+      prompt: '不得挤入批次',
+      duration: 8,
+      seed: 1,
+      steps: 8,
+    };
+    await expect(services.startGeneration(videoRequest)).rejects.toThrow(/another generation/i);
+    await expect(services.retryWork(failedWork.id)).rejects.toThrow(/another generation/i);
+    await expect(services.components.install('speech')).rejects.toThrow(/generation/i);
+    await expect(services.imageModels.install('krea2-turbo')).rejects.toThrow(/generation/i);
+    expect(videoGenerationHandler).not.toHaveBeenCalled();
+    expect(componentInstall).not.toHaveBeenCalled();
+    expect(modelInstall).not.toHaveBeenCalled();
+    expect(startImage).toHaveBeenCalledTimes(1);
+
+    settlements[0]();
+    await expect(services.startGeneration(videoRequest)).rejects.toThrow(/another generation/i);
+    await expect(services.components.install('speech')).rejects.toThrow(/generation/i);
+    expect(services.imageBatches.isActive).toBe(true);
+
+    await vi.waitFor(() => expect(startImage).toHaveBeenCalledTimes(2));
+    settlements[1]();
+    await expect(services.imageBatches.completion).resolves.toEqual({
+      seeds: [42, 43],
+      completed: 2,
+      current: 2,
+    });
+    expect(services.imageBatches.state).toMatchObject({
+      current: 2,
+      total: 2,
+      completed: 2,
+      status: 'done',
+    });
+  });
+
   test('image uses the real media registry and uploads directory without hardware apply', async () => {
     const dataDirectory = await mkdtemp(join(tmpdir(), 'smo-image-services-'));
     vi.spyOn(MediaComponentService.prototype, 'getState').mockImplementation(

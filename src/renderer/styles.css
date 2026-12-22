@@ -1615,6 +1615,20 @@ body[data-window-maximized='true'] .window-resize-handle {
   border-top: 1px solid #e1e6e2;
 }
 
+.image-batch-progress {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px 12px;
+  color: #465149;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.image-batch-failed {
+  color: #973c33;
+}
+
 .job-summary,
 .work-progress,
 .generation-result-actions {
