@@ -63,9 +63,15 @@ export function JobStatus({
         const batch = jobState?.batch !== undefined && jobState.batch.batchId === batchId
           ? jobState.batch
           : null;
+        const confirmedWorks = batch !== null && batch.status !== 'running'
+          ? await window.smo.works.list()
+          : works;
+        if (!mounted) {
+          return;
+        }
         work = selectCurrentWork({
           jobId,
-          works,
+          works: confirmedWorks,
           activeId: jobState?.activeId,
           batch,
         });

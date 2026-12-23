@@ -5,6 +5,19 @@ import { GenerationResultPreview } from '../../src/renderer/GenerationResultPrev
 import type { JobState, SmoApi } from '../../src/shared/ipc';
 import type { Work, WorkStatus } from '../../src/shared/types';
 
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: Deferred<T>['resolve'];
+  const promise = new Promise<T>((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
 function completedWork(mode: Work['mode'], outputPath: string): Work {
   return {
     id: 'job-1',
@@ -56,6 +69,54 @@ afterEach(() => {
 });
 
 describe('GenerationResultPreview', () => {
+  test('refreshes Works after a terminal batch state before previewing the second image', async () => {
+    const first = batchWork('job-1', 1, 'done', 'G:\\output\\first.png', 2);
+    const second = batchWork('job-2', 2, 'done', 'G:\\output\\second.png', 2);
+    const initialWorks = deferred<Work[]>();
+    const refreshedWorks = deferred<Work[]>();
+    const terminalState = deferred<JobState>();
+    const api = mockApi(null);
+    api.works.list
+      .mockReturnValueOnce(initialWorks.promise)
+      .mockReturnValueOnce(refreshedWorks.promise);
+    const getState = vi.fn(() => terminalState.promise);
+    window.smo.jobs = { getState } as unknown as SmoApi['jobs'];
+
+    render(<GenerationResultPreview jobId="job-1" onOpenWorks={vi.fn()} />);
+
+    await act(async () => {
+      initialWorks.resolve([first]);
+      await initialWorks.promise;
+    });
+    expect(getState).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      terminalState.resolve({
+        activeId: null,
+        batch: {
+          batchId: 'batch-1', current: 2, total: 2, completed: 2, status: 'done',
+        },
+      });
+      await terminalState.promise;
+    });
+
+    expect(api.works.list).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      refreshedWorks.resolve([first, second]);
+      await refreshedWorks.promise;
+    });
+
+    const image = await screen.findByLabelText('生成图像结果');
+    await waitFor(() => expect(image).toHaveAttribute(
+      'src',
+      `smo-media://media/${encodeURIComponent('G:\\output\\second.png')}`,
+    ));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 550));
+    });
+    expect(api.works.list).toHaveBeenCalledTimes(2);
+    expect(getState).toHaveBeenCalledTimes(1);
+  });
+
   test('previews the last completed image after a three-work batch finishes', async () => {
     const works = [
       batchWork('job-1', 1, 'done', 'G:\\output\\first.png'),
@@ -114,7 +175,7 @@ describe('GenerationResultPreview', () => {
       'src',
       `smo-media://media/${encodeURIComponent('G:\\output\\second.png')}`,
     ));
-    expect(api.works.list).toHaveBeenCalledTimes(2);
+    expect(api.works.list).toHaveBeenCalledTimes(3);
     expect(api.files.mediaUrl).toHaveBeenCalledWith('G:\\output\\second.png');
   });
 

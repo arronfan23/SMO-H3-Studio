@@ -26,9 +26,13 @@ export function useWorkResult(jobId: string | null): Work | null {
         const batch = jobState?.batch !== undefined && jobState.batch.batchId === batchId
           ? jobState.batch
           : null;
+        const confirmedWorks = batch !== null && batch.status !== 'running'
+          ? await window.smo.works.list()
+          : works;
+        if (!active) return;
         const current = selectCurrentWork({
           jobId,
-          works,
+          works: confirmedWorks,
           activeId: jobState?.activeId,
           batch,
         });

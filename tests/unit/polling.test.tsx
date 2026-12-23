@@ -154,11 +154,53 @@ describe('JobStatus polling lifecycle', () => {
       makeBatchWork('job-2', 2, 'failed', { error: '第二张启动失败' }),
     ]);
     await flushPromises();
+    requests[1].resolve([
+      makeBatchWork('job-1', 1, 'done'),
+      makeBatchWork('job-2', 2, 'failed', { error: '第二张启动失败' }),
+    ]);
+    await flushPromises();
 
     expect(screen.getByRole('alert')).toHaveTextContent('第二张启动失败');
     expect(screen.getByRole('progressbar', { name: '生成进度 job-2' }))
       .toBeInTheDocument();
     expect(vi.getTimerCount()).toBe(0);
+    view.unmount();
+  });
+
+  test('refreshes Works after a terminal batch state before showing the second work error', async () => {
+    const { list, requests } = controlledWorks();
+    const terminalState = deferred<JobState>();
+    const getState = vi.fn(() => terminalState.promise);
+    exposeWorks(list, getState);
+    const first = makeBatchWork('job-1', 1, 'done');
+    const view = render(<JobStatus jobId="job-1" />);
+
+    requests[0].resolve([first]);
+    await flushPromises();
+    expect(getState).toHaveBeenCalledTimes(1);
+    terminalState.resolve({
+      activeId: null,
+      batch: {
+        batchId: 'batch-1', current: 2, total: 3, completed: 1, status: 'failed',
+        failedWorkId: 'job-2', error: '第二张启动冲突',
+      },
+    });
+    await flushPromises();
+
+    expect(list).toHaveBeenCalledTimes(2);
+    requests[1].resolve([
+      first,
+      makeBatchWork('job-2', 2, 'failed', { error: '第二张启动冲突' }),
+    ]);
+    await flushPromises();
+
+    expect(screen.getByRole('alert')).toHaveTextContent('第二张启动冲突');
+    expect(screen.getByRole('progressbar', { name: '生成进度 job-2' }))
+      .toBeInTheDocument();
+    expect(vi.getTimerCount()).toBe(0);
+    await advanceTimers(5_000);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(getState).toHaveBeenCalledTimes(1);
     view.unmount();
   });
 
@@ -213,13 +255,21 @@ describe('JobStatus polling lifecycle', () => {
     await advanceTimers(400);
     requests[2].resolve([work]);
     await flushPromises();
+    requests[3].resolve([
+      work,
+      makeBatchWork('job-2', 2, 'done'),
+      makeBatchWork('job-3', 3, 'done'),
+    ]);
+    await flushPromises();
     expect(screen.getByLabelText('当前批次进度')).toHaveTextContent('第 3 / 3 张');
     expect(screen.getByLabelText('当前批次进度')).toHaveTextContent('已完成 3 张');
     expect(screen.getByLabelText('当前批次进度')).toHaveTextContent('已完成');
+    expect(screen.getByRole('progressbar', { name: '生成进度 job-3' }))
+      .toBeInTheDocument();
     expect(vi.getTimerCount()).toBe(0);
 
     await advanceTimers(5_000);
-    expect(list).toHaveBeenCalledTimes(3);
+    expect(list).toHaveBeenCalledTimes(4);
     expect(getState).toHaveBeenCalledTimes(3);
     view.unmount();
   });
@@ -238,9 +288,12 @@ describe('JobStatus polling lifecycle', () => {
     }));
     const view = render(<JobStatus jobId="job-1" />);
 
-    requests[0].resolve([makeWork(status === 'failed' ? 'failed' : 'done', {
+    const work = makeWork(status === 'failed' ? 'failed' : 'done', {
       batchId: 'batch-1', batchIndex: 1, batchTotal: 3,
-    })]);
+    });
+    requests[0].resolve([work]);
+    await flushPromises();
+    requests[1].resolve([work]);
     await flushPromises();
 
     expect(screen.getByLabelText('当前批次进度')).toHaveTextContent(text);
