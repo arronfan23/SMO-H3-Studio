@@ -987,6 +987,7 @@ export async function createAppServices(
       outputDirectory,
       store,
       openFolder: (path) => files.openFolder(path),
+      showSaveDialog: (options) => dialog.showSaveDialog(options),
     });
     const openComfy = async (): Promise<void> => {
       await shell.openExternal(comfyBaseUrl);
@@ -1014,6 +1015,7 @@ export async function createAppServices(
       cancelGeneration: (id) => imageBatches!.cancel(id),
       imageBatches,
       deleteWork: (id) => workService.deleteWork(id),
+      downloadWork: (id) => workService.downloadWork(id),
       setFavorite: (id, favorite) => workService.setFavorite(id, favorite),
       revealWork: (id) => workService.revealWork(id),
       jobCoordinator,

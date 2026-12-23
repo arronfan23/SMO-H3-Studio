@@ -60,6 +60,7 @@ const smo = {
     list: vi.fn(),
     setFavorite: vi.fn(),
     reveal: vi.fn(),
+    download: vi.fn(),
   },
   files: { mediaUrl: vi.fn() },
   jobs: { start: vi.fn() },
@@ -77,6 +78,7 @@ beforeEach(() => {
     };
   });
   smo.works.reveal.mockResolvedValue(undefined);
+  smo.works.download.mockResolvedValue('G:\\exports\\image-work-1.png');
   smo.files.mediaUrl.mockImplementation(
     async (path: string) => `smo-media://media/${encodeURIComponent(path)}`,
   );
@@ -122,17 +124,23 @@ describe('RecentImagesPanel', () => {
     expect(onOpenWorks).toHaveBeenCalledTimes(1);
   });
 
-  test('下载使用受控 media URL 和原输出文件名', async () => {
+  test('下载调用主进程并显示成功、取消和错误状态且不启动生成', async () => {
     render(<RecentImagesPanel active onReuse={vi.fn()} onOpenWorks={vi.fn()} />);
     const item = (await screen.findByText('image-work-1')).closest('li') as HTMLElement;
 
-    const download = await within(item).findByRole('link', { name: '下载' });
-    expect(download).toHaveAttribute(
-      'href',
-      `smo-media://media/${encodeURIComponent(outputPath)}`,
-    );
-    expect(download).toHaveAttribute('download', 'image-work-1.png');
-    expect(smo.files.mediaUrl).toHaveBeenCalledWith(outputPath);
+    fireEvent.click(await within(item).findByRole('button', { name: '下载' }));
+    expect(smo.works.download).toHaveBeenCalledWith('image-work-1');
+    expect(await within(item).findByRole('status')).toHaveTextContent('下载完成');
+
+    smo.works.download.mockResolvedValueOnce(null);
+    fireEvent.click(within(item).getByRole('button', { name: '下载' }));
+    expect(await within(item).findByRole('status')).toHaveTextContent('已取消下载');
+
+    smo.works.download.mockRejectedValueOnce(new Error('保存副本失败'));
+    fireEvent.click(within(item).getByRole('button', { name: '下载' }));
+    expect(await within(item).findByRole('alert')).toHaveTextContent('保存副本失败');
+    expect(smo.works.download).toHaveBeenCalledTimes(3);
+    expect(smo.jobs.start).not.toHaveBeenCalled();
   });
 
   test('最近与已收藏筛选只读取图像作品', async () => {

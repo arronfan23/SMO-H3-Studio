@@ -3,7 +3,7 @@ import type { ElectronApplication, Locator, Page } from '@playwright/test';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -2096,6 +2096,14 @@ test.describe('SMO.H3 Studio end-to-end', () => {
 
   test('multi-model image workbench：多模型切换、顺序批次、模板与最近图像通过真实 Electron 串联', async () => {
     const testInfo = test.info();
+    const accent = await sharp({
+      create: {
+        width: 256,
+        height: 512,
+        channels: 3,
+        background: { r: 218, g: 190, b: 64 },
+      },
+    }).png().toBuffer();
     const png = await sharp({
       create: {
         width: 512,
@@ -2103,7 +2111,7 @@ test.describe('SMO.H3 Studio end-to-end', () => {
         channels: 3,
         background: { r: 32, g: 148, b: 112 },
       },
-    }).png().toBuffer();
+    }).composite([{ input: accent, top: 0, left: 0 }]).png().toBuffer();
     const modelDirectory = join(tempDirectory!, 'empty-image-models');
 
     await app!.close();
@@ -2307,6 +2315,54 @@ test.describe('SMO.H3 Studio end-to-end', () => {
     await expect.poll(() => recentKrea.locator('img').evaluate(
       (element) => (element as HTMLImageElement).naturalWidth,
     )).toBeGreaterThan(0);
+
+    const outputPath = kreaWorks[0].outputPath!;
+    const downloadedPath = testInfo.outputPath(`downloaded-${basename(outputPath)}`);
+    await app.evaluate(async ({ dialog }, targetPath) => {
+      const probeGlobal = process as unknown as {
+        __smoImageDownloadOriginalDialog?: typeof dialog.showSaveDialog;
+        __smoImageDownloadDialogCalls?: number;
+      };
+      probeGlobal.__smoImageDownloadOriginalDialog = dialog.showSaveDialog;
+      probeGlobal.__smoImageDownloadDialogCalls = 0;
+      dialog.showSaveDialog = async () => {
+        probeGlobal.__smoImageDownloadDialogCalls! += 1;
+        return { canceled: false, filePath: targetPath };
+      };
+    }, downloadedPath);
+    try {
+      await recentKrea.getByRole('button', { name: '下载', exact: true }).click();
+      await expect(recentKrea.getByText('下载完成', { exact: true })).toBeVisible();
+      await expect.poll(() => existsSync(downloadedPath)).toBe(true);
+      const [downloadedPng, workPng] = await Promise.all([
+        readFile(downloadedPath),
+        readFile(outputPath),
+      ]);
+      expect(downloadedPng.equals(workPng)).toBe(true);
+      await assertNonBlankScreenshot(downloadedPath);
+      expect(await app.evaluate(() => {
+        const probeGlobal = process as unknown as {
+          __smoImageDownloadDialogCalls?: number;
+        };
+        return probeGlobal.__smoImageDownloadDialogCalls ?? 0;
+      })).toBe(1);
+      expect(comfyMock.submittedPrompts).toHaveLength(4);
+      expect(await page.evaluate(
+        () => (window as unknown as SmoGlobal).smo.works.list(),
+      )).toHaveLength(4);
+    } finally {
+      await app.evaluate(({ dialog }) => {
+        const probeGlobal = process as unknown as {
+          __smoImageDownloadOriginalDialog?: typeof dialog.showSaveDialog;
+          __smoImageDownloadDialogCalls?: number;
+        };
+        if (probeGlobal.__smoImageDownloadOriginalDialog !== undefined) {
+          dialog.showSaveDialog = probeGlobal.__smoImageDownloadOriginalDialog;
+        }
+        delete probeGlobal.__smoImageDownloadOriginalDialog;
+        delete probeGlobal.__smoImageDownloadDialogCalls;
+      });
+    }
 
     for (const viewport of [
       { width: 1280, height: 820 },

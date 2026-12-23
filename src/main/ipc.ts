@@ -60,6 +60,7 @@ export interface IpcServices {
   startGeneration: GenerationHandler;
   retryWork: (id: string) => Promise<GenerationStartResult>;
   deleteWork: (id: string) => Promise<void>;
+  downloadWork: (id: string) => Promise<string | null>;
   setFavorite: (id: string, favorite: boolean) => Work | Promise<Work>;
   revealWork: (id?: string) => Promise<void>;
   jobCoordinator: Pick<
@@ -346,6 +347,8 @@ async function dispatch(
     case 'works:delete':
       await services.deleteWork(request.payload.id);
       return undefined;
+    case 'works:download':
+      return services.downloadWork(request.payload.id);
     case 'works:rename':
       return services.store.renameWork(request.payload.id, request.payload.title);
     case 'works:setFavorite':

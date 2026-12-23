@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Download,
   FolderOpen,
   Image as ImageIcon,
   Library,
@@ -13,8 +12,9 @@ import {
 } from '../shared/image-reuse';
 import type { Work } from '../shared/types';
 import { StatusBadge } from './JobStatus';
-import { errorMessage, fileName } from './ui';
+import { errorMessage } from './ui';
 import { useMediaUrl } from './useMediaUrl';
+import { WorkDownloadButton } from './WorkDownloadButton';
 
 interface RecentImageItemProps {
   work: Work;
@@ -73,16 +73,7 @@ function RecentImageItem({
             <RotateCcw size={14} aria-hidden="true" />
             复用参数
           </button>
-          {outputPath !== null && url !== null && (
-            <a
-              className="button button-secondary"
-              href={url}
-              download={fileName(outputPath)}
-            >
-              <Download size={14} aria-hidden="true" />
-              下载
-            </a>
-          )}
+          {outputPath !== null && <WorkDownloadButton workId={work.id} iconSize={14} />}
         </div>
       </div>
     </li>

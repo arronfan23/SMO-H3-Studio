@@ -186,7 +186,14 @@ function createSmoMock() {
       validate: vi.fn(),
     },
     hardware: { detect: vi.fn(), recommend: vi.fn(), apply: vi.fn() },
-    works: { list: vi.fn(), delete: vi.fn(), rename: vi.fn(), setFavorite: vi.fn(), reveal: vi.fn() },
+    works: {
+      list: vi.fn(),
+      delete: vi.fn(),
+      download: vi.fn(),
+      rename: vi.fn(),
+      setFavorite: vi.fn(),
+      reveal: vi.fn(),
+    },
   };
 }
 
@@ -266,6 +273,7 @@ beforeEach(() => {
   smo.works.rename.mockRejectedValue(new Error('Unexpected work rename'));
   smo.works.setFavorite.mockRejectedValue(new Error('Unexpected favorite update'));
   smo.works.reveal.mockResolvedValue(undefined);
+  smo.works.download.mockResolvedValue('G:\\exports\\saved.png');
   smo.jobs.start.mockResolvedValue({ id: 'job-1' });
   smo.jobs.retry.mockRejectedValue(new Error('Unexpected retry'));
   smo.jobs.cancel.mockResolvedValue(undefined);
@@ -6248,9 +6256,9 @@ describe('works page actions', () => {
     fireEvent.click(within(plainCard).getByRole('button', { name: '收藏' }));
     expect(smo.works.setFavorite).toHaveBeenCalledWith(plain.id, true);
     await within(plainCard).findByRole('button', { name: '取消收藏' });
-    const download = await within(plainCard).findByRole('link', { name: '下载' });
-    expect(download).toHaveAttribute('download', 'plain.png');
-    expect(download).toHaveAttribute('href', expect.stringMatching(/^smo-media:/));
+    fireEvent.click(await within(plainCard).findByRole('button', { name: '下载' }));
+    expect(smo.works.download).toHaveBeenCalledWith(plain.id);
+    expect(await within(plainCard).findByRole('status')).toHaveTextContent('下载完成');
 
     fireEvent.click(screen.getByRole('button', { name: '只看收藏' }));
     fireEvent.click(within(screen.getByRole('group', { name: '作品类型' })).getByRole('button', {

@@ -283,6 +283,9 @@ async function createHarness(overrides: Partial<IpcServices> = {}) {
     revealWork: async () => {
       throw new Error('Unexpected revealWork call');
     },
+    downloadWork: async () => {
+      throw new Error('Unexpected downloadWork call');
+    },
     jobCoordinator,
     llm: {
       listModels: async () => {
@@ -2208,6 +2211,28 @@ describe('main-process IPC handlers', () => {
     expect(revealed).toEqual([undefined, 'work-1']);
   });
 
+  test('dispatches download with only an id and rejects target path injection', async () => {
+    const downloaded: string[] = [];
+    const harness = await createHarness({
+      downloadWork: async (id) => {
+        downloaded.push(id);
+        return id === 'cancelled' ? null : 'G:\\exports\\saved.png';
+      },
+    });
+
+    await expect(harness.invoke('works:download', { id: 'work-1' }))
+      .resolves.toBe('G:\\exports\\saved.png');
+    await expect(harness.invoke('works:download', { id: 'cancelled' }))
+      .resolves.toBeNull();
+    await expect(harness.invoke('works:download', {
+      id: 'work-1',
+      filePath: 'G:\\outside\\injected.png',
+    })).rejects.toThrow();
+    await expect(harness.invoke('works:download', { id: '' })).rejects.toThrow();
+
+    expect(downloaded).toEqual(['work-1', 'cancelled']);
+  });
+
   test('uses saved main-process credentials for all LLM services', async () => {
     const apiKey = 'sk-main-process-only';
     const upstream = await useUpstream((request, response, body) => {
@@ -2829,6 +2854,12 @@ describe('preload API', () => {
     });
   });
 
+  test('works download invokes the fixed IPC channel with only an id', async () => {
+    await api.works.download('work-1');
+
+    expect(ipcRendererInvoke).toHaveBeenCalledWith('works:download', { id: 'work-1' });
+  });
+
   test('exposes only the fixed domain methods', () => {
     expect(Object.keys(api).sort()).toEqual([
       'app',
@@ -2890,7 +2921,14 @@ describe('preload API', () => {
       'validate',
     ]);
     expect(Object.keys(api.hardware).sort()).toEqual(['apply', 'detect', 'recommend', 'reset']);
-    expect(Object.keys(api.works)).toEqual(['delete', 'list', 'rename', 'reveal', 'setFavorite']);
+    expect(Object.keys(api.works)).toEqual([
+      'delete',
+      'download',
+      'list',
+      'rename',
+      'reveal',
+      'setFavorite',
+    ]);
     expect(Object.keys(api.files).sort()).toEqual([
       'authorizeDroppedAudio',
       'authorizeDroppedImage',

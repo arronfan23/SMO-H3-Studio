@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
-import { Download, ExternalLink, FolderOpen, Pencil, Play, RefreshCw, RotateCcw, Star, Trash2, UserPlus, X } from 'lucide-react';
+import { ExternalLink, FolderOpen, Pencil, Play, RefreshCw, RotateCcw, Star, Trash2, UserPlus, X } from 'lucide-react';
 import { parseImageReuseParameters, type ImageReuseParameters } from '../shared/image-reuse';
 import type { Avatar, Work, WorkMode, WorkStatus } from '../shared/types';
 import { StatusBadge } from './JobStatus';
 import { WorkProgressBar } from './WorkProgressBar';
 import { useMediaUrl } from './useMediaUrl';
+import { WorkDownloadButton } from './WorkDownloadButton';
 import { errorMessage, fileName, formatElapsedDuration, readWorkExecution, readWorkProgress } from './ui';
 
 type WorkType = 'all' | 'speech' | 'image' | 'video';
@@ -55,17 +56,6 @@ function WorkMedia({ work }: { work: Work }) {
     return <img aria-label={`作品图像 ${work.id}`} alt={`作品图像 ${work.id}`} src={url} />;
   }
   return <video aria-label={`作品视频 ${work.id}`} controls preload="metadata" src={url} />;
-}
-
-function ImageWorkDownload({ outputPath }: { outputPath: string }) {
-  const { url } = useMediaUrl(outputPath);
-  if (url === null) return null;
-  return (
-    <a className="button button-secondary" href={url} download={fileName(outputPath)}>
-      <Download size={16} aria-hidden="true" />
-      下载
-    </a>
-  );
 }
 
 /**
@@ -684,7 +674,7 @@ export function WorksPage({
                   )}
                 {work.status === 'done' && work.outputPath && (
                   <>
-                    {work.mode === 'image' && <ImageWorkDownload outputPath={work.outputPath} />}
+                    {work.mode === 'image' && <WorkDownloadButton workId={work.id} />}
                     <button
                       className="button button-secondary"
                       type="button"

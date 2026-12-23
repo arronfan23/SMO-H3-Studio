@@ -156,6 +156,7 @@ const api: SmoApi = {
   },
   works: {
     delete: (id) => ipcRenderer.invoke('works:delete', { id }),
+    download: (id) => ipcRenderer.invoke('works:download', { id }),
     list: () => ipcRenderer.invoke('works:list', {}),
     rename: (input) => ipcRenderer.invoke('works:rename', input),
     reveal: async (input) => {

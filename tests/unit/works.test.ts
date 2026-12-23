@@ -2,7 +2,7 @@
 
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, realpath, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
@@ -296,6 +296,107 @@ describe('WorkService favorites and safe reveal', () => {
 
     await expect(harness.service.revealWork(work.id)).rejects.toThrow(/output directory/i);
     expect(harness.openFolder).not.toHaveBeenCalled();
+  });
+});
+
+describe('WorkService.downloadWork', () => {
+  async function addImageWork(
+    harness: Harness,
+    id: string,
+    outputPath: string,
+    status: 'done' | 'running' = 'done',
+  ) {
+    await mkdir(dirname(outputPath), { recursive: true });
+    await writeFile(outputPath, Buffer.from([0, 1, 2, 3, 127, 128, 255]));
+    return harness.store.addWork({
+      id,
+      avatarId: null,
+      mode: 'image',
+      outputPath,
+      status,
+    });
+  }
+
+  test('copies a real completed output to the user-selected path', async () => {
+    const harness = await createHarness();
+    const outputPath = join(harness.outputDirectory, 'SMO-Image', 'source.png');
+    const work = await addImageWork(harness, 'download-work', outputPath);
+    const savedPath = join(harness.directory, 'exports', 'saved.png');
+    await mkdir(dirname(savedPath), { recursive: true });
+    const showSaveDialog = vi.fn(async (_options: { defaultPath?: string }) => ({
+      canceled: false,
+      filePath: savedPath,
+    }));
+    const service = new WorkService({
+      outputDirectory: harness.outputDirectory,
+      store: harness.store,
+      showSaveDialog,
+    });
+
+    await expect(service.downloadWork(work.id)).resolves.toBe(savedPath);
+
+    expect(await readFile(savedPath)).toEqual(await readFile(outputPath));
+    expect(showSaveDialog).toHaveBeenCalledWith({
+      defaultPath: await realpath(outputPath),
+    });
+  });
+
+  test('returns null without copying when the save dialog is cancelled', async () => {
+    const harness = await createHarness();
+    const outputPath = join(harness.outputDirectory, 'SMO-Image', 'cancel.png');
+    const work = await addImageWork(harness, 'cancel-work', outputPath);
+    const showSaveDialog = vi.fn(async () => ({ canceled: true, filePath: '' }));
+    const service = new WorkService({
+      outputDirectory: harness.outputDirectory,
+      store: harness.store,
+      showSaveDialog,
+    });
+
+    await expect(service.downloadWork(work.id)).resolves.toBeNull();
+    expect(showSaveDialog).toHaveBeenCalledTimes(1);
+  });
+
+  test('rejects unknown, outside, and non-done works before showing a dialog', async () => {
+    const harness = await createHarness();
+    const outsidePath = join(harness.directory, 'outside.png');
+    const outside = await addImageWork(harness, 'outside-download', outsidePath);
+    const runningPath = join(harness.outputDirectory, 'SMO-Image', 'running.png');
+    const running = await addImageWork(
+      harness,
+      'running-download',
+      runningPath,
+      'running',
+    );
+    const showSaveDialog = vi.fn(async () => ({ canceled: false, filePath: 'unused.png' }));
+    const service = new WorkService({
+      outputDirectory: harness.outputDirectory,
+      store: harness.store,
+      showSaveDialog,
+    });
+
+    await expect(service.downloadWork('unknown')).rejects.toThrow(/work not found/i);
+    await expect(service.downloadWork(outside.id)).rejects.toThrow(/output directory/i);
+    await expect(service.downloadWork(running.id)).rejects.toThrow(/completed|done/i);
+    expect(showSaveDialog).not.toHaveBeenCalled();
+  });
+
+  test('rejects selecting the source file as the destination without changing it', async () => {
+    const harness = await createHarness();
+    const outputPath = join(harness.outputDirectory, 'SMO-Image', 'same.png');
+    const work = await addImageWork(harness, 'same-download', outputPath);
+    const original = await readFile(outputPath);
+    const showSaveDialog = vi.fn(async () => ({
+      canceled: false,
+      filePath: outputPath,
+    }));
+    const service = new WorkService({
+      outputDirectory: harness.outputDirectory,
+      store: harness.store,
+      showSaveDialog,
+    });
+
+    await expect(service.downloadWork(work.id)).rejects.toThrow(/same|source|destination/i);
+    expect(await readFile(outputPath)).toEqual(original);
   });
 });
 

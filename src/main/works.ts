@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
-import { lstat, readdir, realpath, rm, stat } from 'node:fs/promises';
+import { copyFile, lstat, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import type { SaveDialogOptions, SaveDialogReturnValue } from 'electron';
 import type { Work, WorkMode } from '../shared/types';
 import type { Store } from './store';
 
@@ -353,6 +354,7 @@ export interface WorkServiceOptions {
   outputDirectory: string;
   store: Pick<Store, 'getWork' | 'deleteWork' | 'updateWork'>;
   openFolder?: (path: string) => Promise<void>;
+  showSaveDialog?: (options: SaveDialogOptions) => Promise<SaveDialogReturnValue>;
   removeFile?: typeof rm;
 }
 
@@ -372,12 +374,16 @@ export class WorkService {
   private readonly outputDirectory: string;
   private readonly store: Pick<Store, 'getWork' | 'deleteWork' | 'updateWork'>;
   private readonly openFolder?: (path: string) => Promise<void>;
+  private readonly showSaveDialog?: (
+    options: SaveDialogOptions,
+  ) => Promise<SaveDialogReturnValue>;
   private readonly removeFile?: typeof rm;
 
   constructor(options: WorkServiceOptions) {
     this.outputDirectory = options.outputDirectory;
     this.store = options.store;
     this.openFolder = options.openFolder;
+    this.showSaveDialog = options.showSaveDialog;
     this.removeFile = options.removeFile;
   }
 
@@ -397,16 +403,7 @@ export class WorkService {
     if (openFolder === undefined) {
       throw new Error('Safe output folder opener is not configured');
     }
-    const root = resolve(this.outputDirectory);
-    let realRoot: string;
-    try {
-      realRoot = await realpath(root);
-    } catch {
-      throw new Error('Output directory does not exist');
-    }
-    if (!(await stat(realRoot)).isDirectory()) {
-      throw new Error('Output directory is not a directory');
-    }
+    const realRoot = await this.resolveOutputRoot();
     if (id === undefined) {
       await openFolder(realRoot);
       return;
@@ -417,21 +414,7 @@ export class WorkService {
     if (work === null) {
       throw new Error(`Work not found: ${workId}`);
     }
-    if (work.outputPath === null || work.outputPath.trim().length === 0) {
-      throw new Error(`Work has no registered output: ${workId}`);
-    }
-    const candidate = resolve(work.outputPath);
-    assertInside(root, candidate);
-    let realOutput: string;
-    try {
-      realOutput = await realpath(candidate);
-    } catch {
-      throw new Error(`Work output file does not exist: ${workId}`);
-    }
-    assertInside(realRoot, realOutput);
-    if (!(await stat(realOutput)).isFile()) {
-      throw new Error(`Work output is not a regular file: ${workId}`);
-    }
+    const realOutput = await this.resolveRegisteredOutput(workId, work.outputPath);
     const parent = dirname(realOutput);
     const relativeParent = relative(realRoot, parent);
     if (
@@ -442,6 +425,85 @@ export class WorkService {
       throw new Error('Work output must be inside the output directory');
     }
     await openFolder(parent);
+  }
+
+  async downloadWork(id: string): Promise<string | null> {
+    const workId = assertValidWorkId(id);
+    const work = this.store.getWork(workId);
+    if (work === null) {
+      throw new Error(`Work not found: ${workId}`);
+    }
+    if (work.status !== 'done') {
+      throw new Error('Only completed works can be downloaded');
+    }
+    const source = await this.resolveRegisteredOutput(workId, work.outputPath);
+    const showSaveDialog = this.showSaveDialog;
+    if (showSaveDialog === undefined) {
+      throw new Error('Save dialog is not configured');
+    }
+    const result = await showSaveDialog({ defaultPath: source });
+    if (result.canceled || result.filePath.trim().length === 0) {
+      return null;
+    }
+    const destination = resolve(result.filePath);
+    if (relative(source, destination) === '') {
+      throw new Error('Source and destination must be different files');
+    }
+    const destinationStats = await stat(destination).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      },
+    );
+    if (destinationStats !== null) {
+      const realDestination = await realpath(destination);
+      const sourceStats = await stat(source);
+      if (
+        relative(source, realDestination) === '' ||
+        (sourceStats.dev === destinationStats.dev &&
+          sourceStats.ino === destinationStats.ino)
+      ) {
+        throw new Error('Source and destination must be different files');
+      }
+    }
+    await copyFile(source, destination);
+    return destination;
+  }
+
+  private async resolveOutputRoot(): Promise<string> {
+    let realRoot: string;
+    try {
+      realRoot = await realpath(resolve(this.outputDirectory));
+    } catch {
+      throw new Error('Output directory does not exist');
+    }
+    if (!(await stat(realRoot)).isDirectory()) {
+      throw new Error('Output directory is not a directory');
+    }
+    return realRoot;
+  }
+
+  private async resolveRegisteredOutput(
+    workId: string,
+    outputPath: string | null,
+  ): Promise<string> {
+    if (outputPath === null || outputPath.trim().length === 0) {
+      throw new Error(`Work has no registered output: ${workId}`);
+    }
+    const candidate = resolve(outputPath);
+    assertInside(resolve(this.outputDirectory), candidate);
+    const realRoot = await this.resolveOutputRoot();
+    let realOutput: string;
+    try {
+      realOutput = await realpath(candidate);
+    } catch {
+      throw new Error(`Work output file does not exist: ${workId}`);
+    }
+    assertInside(realRoot, realOutput);
+    if (!(await stat(realOutput)).isFile()) {
+      throw new Error(`Work output is not a regular file: ${workId}`);
+    }
+    return realOutput;
   }
 
   async deleteWork(id: string): Promise<void> {

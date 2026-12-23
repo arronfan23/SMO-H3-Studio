@@ -126,6 +126,7 @@ export const IPC_CHANNELS = [
   'assets:delete',
   'works:list',
   'works:delete',
+  'works:download',
   'works:rename',
   'works:setFavorite',
   'works:reveal',
@@ -617,6 +618,10 @@ export function createIpcSchema() {
       z.object({ id: nonEmptyString }).strict(),
     ),
     requestSchema(
+      'works:download',
+      z.object({ id: nonEmptyString }).strict(),
+    ),
+    requestSchema(
       'works:rename',
       z.object({ id: nonEmptyString, title: nonEmptyString.max(120) }).strict(),
     ),
@@ -807,6 +812,7 @@ export interface SmoApi {
   readonly works: {
     list(): Promise<Work[]>;
     delete(id: string): Promise<void>;
+    download(id: string): Promise<string | null>;
     rename(input: IpcPayload<'works:rename'>): Promise<Work>;
     setFavorite(id: string, favorite: boolean): Promise<Work>;
     reveal(input?: IpcPayload<'works:reveal'>): Promise<void>;
