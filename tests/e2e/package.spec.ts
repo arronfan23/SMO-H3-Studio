@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -21,7 +21,10 @@ import type { SmoApi } from '../../src/shared/ipc';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = join(__dirname, '..', '..');
-const RELEASE_DIRECTORY = join(PROJECT_ROOT, 'release');
+const RELEASE_DIRECTORY = resolve(
+  PROJECT_ROOT,
+  process.env.SMO_RELEASE_DIRECTORY ?? 'release',
+);
 const SHORTCUT_SCRIPT = join(PROJECT_ROOT, 'scripts', 'create-shortcut.ps1');
 const TEST_LLM_API_KEY = 'smo-package-test-key';
 const AVATAR_NAME = 'PKG Test Avatar';
@@ -284,6 +287,13 @@ async function scanSensitiveFiles(root: string): Promise<string[]> {
         violations.push(full);
       }
       if (/\.(mp4|webm|mov|wav|mp3|flac|ogg|m4a|aac|opus)$/.test(lower)) {
+        violations.push(full);
+      }
+      const normalized = full.replaceAll('\\', '/');
+      if (
+        /\.(png|jpe?g|webp|gif|bmp|ico)$/.test(lower) &&
+        !normalized.includes('/resources/brand/')
+      ) {
         violations.push(full);
       }
       if (/\.(md|txt|json|js|ts|yaml|yml|html|css|py|toml|lock)$/.test(lower)) {
@@ -807,10 +817,22 @@ test.describe('SMO.H3 Studio portable package', () => {
       .filter((entry) => entry.endsWith('.json'))
       .sort();
     expect(workflowFiles).toEqual([
+      'anima-turbo.json',
       'audio-digital-human.json',
+      'krea2-turbo.json',
       'qwen-image-2-1.json',
       'text-ref2va.json',
     ]);
+    expect(JSON.parse(await readFile(
+      join(packagedResourcesPath, 'resources', 'environment', 'image-models.json'),
+      'utf8',
+    ))).toMatchObject({
+      'krea2-turbo': { revision: '588feaf955b08b9ac4723eeb751752ab045dba71' },
+      'anima-turbo': { revision: '1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101' },
+    });
+    expect(existsSync(
+      join(packagedResourcesPath, 'resources', 'prompt-templates.json'),
+    )).toBe(false);
 
     const skillEntries = await readdir(join(packagedResourcesPath, 'resources', 'skills'), {
       withFileTypes: true,
@@ -897,8 +919,7 @@ test.describe('SMO.H3 Studio portable package', () => {
       deleted: null,
     });
 
-    const violations = await scanSensitiveFiles(packagedResourcesPath);
-    expect(violations).toEqual([]);
+    expect(await scanSensitiveFiles(packagedResourcesPath)).toEqual([]);
   });
 
   test('packaged app shows the current version release notes instead of generic fallback', async () => {

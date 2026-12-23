@@ -13,6 +13,7 @@ import { startComfyMock } from '../fixtures/mock-comfy';
 import { startLlmMock } from '../fixtures/mock-llm';
 import { writeReadyEnvironment } from '../fixtures/ready-environment';
 import { DEFAULT_MODEL_DIRECTORY } from '../../src/shared/generation-options';
+import type { Work } from '../../src/shared/types';
 import { Store } from '../../src/main/store';
 import { convertAudio } from '../../src/main/audio-converter';
 
@@ -23,9 +24,27 @@ const TEST_LLM_API_KEY = 'smo-e2e-test-key';
 interface SmoGlobal {
   smo: {
     works: {
-      list: () => Promise<Array<{ id: string; status: string; metadata?: { retryOf?: string } }>>;
+      list: () => Promise<Work[]>;
     };
   };
+}
+
+type ComfyGraph = Record<
+  string,
+  { class_type: string; inputs: Record<string, unknown> }
+>;
+
+interface MultiModelImageProbeSnapshot {
+  installRequests: string[];
+  revealRequests: Array<string | null>;
+  submissions: Array<{
+    workId: string;
+    promptId: string;
+    activeJobsAtSubmit: number;
+    activeWaitsAtSubmit: number;
+  }>;
+  completionOrder: string[];
+  maxActiveWaits: number;
 }
 
 const FFMPEG_PATH =
@@ -127,6 +146,7 @@ async function installImageBackendProbe(
     type Graph = Record<string, { inputs: Record<string, unknown> }>;
     type ProbeServices = {
       components: { getState: (id: 'speech' | 'image') => unknown };
+      imageModels: { getState: (modelId: string) => unknown };
       comfy: {
         uploadFile: (input: {
           filePath: string;
@@ -156,6 +176,15 @@ async function installImageBackendProbe(
     if (!services) {
       throw new Error('Image E2E service probe is unavailable');
     }
+    services.imageModels.getState = (modelId) => ({
+      modelId,
+      status: 'ready',
+      downloadedBytes: 1,
+      totalBytes: 1,
+      currentFile: null,
+      error: null,
+      active: false,
+    });
     const originalGetState = services.components.getState.bind(services.components);
     services.components.getState = (id) =>
       id === 'image'
@@ -204,6 +233,262 @@ async function installImageBackendProbe(
       },
     ];
   }, options);
+}
+
+async function installMultiModelImageBackendProbe(
+  app: ElectronApplication,
+  options: { outputDirectory: string; pngBase64: string },
+): Promise<void> {
+  await expect.poll(() =>
+    app.evaluate(() => Object.hasOwn(process, '__smoImageE2eServices')),
+  ).toBe(true);
+  await app.evaluate(async (_electron, { outputDirectory, pngBase64 }) => {
+    type Graph = Record<
+      string,
+      { class_type: string; inputs: Record<string, unknown> }
+    >;
+    type ModelState = {
+      modelId: string;
+      status: 'ready';
+      downloadedBytes: number;
+      totalBytes: number;
+      currentFile: null;
+      error: null;
+      active: false;
+    };
+    type Submission = {
+      workId: string;
+      outputNodeId: string;
+      promptId: string;
+      activeJobsAtSubmit: number;
+      activeWaitsAtSubmit: number;
+    };
+    type Probe = {
+      installRequests: string[];
+      revealRequests: Array<string | null>;
+      submissions: Submission[];
+      completionOrder: string[];
+      activeWaits: number;
+      maxActiveWaits: number;
+    };
+    type ProbeServices = {
+      imageModels: {
+        getState: (modelId: string) => ModelState;
+        restore: (modelId: string) => Promise<ModelState>;
+        install: (modelId: string) => Promise<ModelState>;
+      };
+      comfy: {
+        submit: (graph: Graph) => Promise<{
+          prompt_id: string;
+          number: number;
+          node_errors: Record<string, never>;
+        }>;
+        waitForCompletion: (
+          promptId: string,
+          onProgress?: (progress: { value: number; max: number }) => void,
+          onExecution?: (update: unknown) => void,
+        ) => Promise<void>;
+        history: (promptId: string) => Promise<Array<{
+          nodeId: string;
+          kind: 'images';
+          filename: string;
+          subfolder: string;
+          type: 'output';
+        }>>;
+      };
+      jobCoordinator: { activeCount: number };
+      revealWork: (id?: string) => Promise<void>;
+    };
+    const probeGlobal = process as unknown as {
+      __smoImageE2eServices?: ProbeServices;
+      __smoMultiImageE2eProbe?: Probe;
+    };
+    const services = probeGlobal.__smoImageE2eServices;
+    if (!services) {
+      throw new Error('Image E2E service probe is unavailable');
+    }
+    const probe: Probe = {
+      installRequests: [],
+      revealRequests: [],
+      submissions: [],
+      completionOrder: [],
+      activeWaits: 0,
+      maxActiveWaits: 0,
+    };
+    probeGlobal.__smoMultiImageE2eProbe = probe;
+
+    const readyState = (modelId: string): ModelState => ({
+      modelId,
+      status: 'ready',
+      downloadedBytes: 1,
+      totalBytes: 1,
+      currentFile: null,
+      error: null,
+      active: false,
+    });
+    services.imageModels.getState = (modelId) => readyState(modelId);
+    services.imageModels.restore = async (modelId) => readyState(modelId);
+    services.imageModels.install = async (modelId) => {
+      probe.installRequests.push(modelId);
+      throw new Error('The multi-model E2E test must not install model weights');
+    };
+
+    services.revealWork = async (id) => {
+      probe.revealRequests.push(id ?? null);
+    };
+
+    const originalSubmit = services.comfy.submit.bind(services.comfy);
+    const originalWaitForCompletion =
+      services.comfy.waitForCompletion.bind(services.comfy);
+    const byPromptId = new Map<string, Submission>();
+
+    services.comfy.submit = async (graph) => {
+      const output = Object.entries(graph).find(
+        ([, node]) => node.class_type === 'SaveImageAdvanced',
+      );
+      const prefix = output?.[1].inputs.filename_prefix;
+      if (!output || typeof prefix !== 'string') {
+        throw new Error('Image output prefix is missing from the submitted graph');
+      }
+      const submission: Submission = {
+        workId: prefix.slice(prefix.lastIndexOf('/') + 1),
+        outputNodeId: output[0],
+        promptId: '',
+        activeJobsAtSubmit: services.jobCoordinator.activeCount,
+        activeWaitsAtSubmit: probe.activeWaits,
+      };
+      probe.submissions.push(submission);
+      const submitted = await originalSubmit(graph);
+      submission.promptId = submitted.prompt_id;
+      byPromptId.set(submitted.prompt_id, submission);
+      return submitted;
+    };
+
+    services.comfy.waitForCompletion = async (
+      promptId,
+      onProgress,
+      onExecution,
+    ) => {
+      probe.activeWaits += 1;
+      probe.maxActiveWaits = Math.max(probe.maxActiveWaits, probe.activeWaits);
+      try {
+        await originalWaitForCompletion(promptId, onProgress, onExecution);
+        const submission = byPromptId.get(promptId);
+        if (!submission) {
+          throw new Error(`No probed image submission for ${promptId}`);
+        }
+        const { mkdir, writeFile } = process.getBuiltinModule('node:fs/promises');
+        const { join } = process.getBuiltinModule('node:path');
+        const directory = join(outputDirectory, 'SMO-Image');
+        await mkdir(directory, { recursive: true });
+        await writeFile(
+          join(directory, `${submission.workId}_00001.png`),
+          Buffer.from(pngBase64, 'base64'),
+        );
+        probe.completionOrder.push(submission.workId);
+      } finally {
+        probe.activeWaits -= 1;
+      }
+    };
+
+    services.comfy.history = async (promptId) => {
+      const submission = byPromptId.get(promptId);
+      if (!submission) {
+        throw new Error(`No probed image history for ${promptId}`);
+      }
+      return [{
+        nodeId: submission.outputNodeId,
+        kind: 'images',
+        filename: `${submission.workId}_00001.png`,
+        subfolder: 'SMO-Image',
+        type: 'output',
+      }];
+    };
+  }, options);
+}
+
+async function readMultiModelImageProbe(
+  app: ElectronApplication,
+): Promise<MultiModelImageProbeSnapshot> {
+  return app.evaluate(() => {
+    const probe = (process as unknown as {
+      __smoMultiImageE2eProbe?: MultiModelImageProbeSnapshot;
+    }).__smoMultiImageE2eProbe;
+    if (!probe) throw new Error('Multi-model image probe is unavailable');
+    return {
+      installRequests: [...probe.installRequests],
+      revealRequests: [...probe.revealRequests],
+      submissions: probe.submissions.map((submission) => ({ ...submission })),
+      completionOrder: [...probe.completionOrder],
+      maxActiveWaits: probe.maxActiveWaits,
+    };
+  });
+}
+
+async function assertNonBlankScreenshot(path: string): Promise<void> {
+  const stats = await sharp(path).stats();
+  expect(stats.channels.length).toBeGreaterThan(0);
+  expect(Math.max(...stats.channels.map((channel) => channel.stdev)))
+    .toBeGreaterThan(5);
+}
+
+async function assertMultiModelImageLayout(
+  page: Page,
+  viewport: { width: number; height: number },
+): Promise<void> {
+  const violations = await page.evaluate(() => {
+    const selectors = [
+      '.image-model-picker',
+      '#image-main-panel .button-generate',
+      '[aria-label="当前批次进度"]',
+      '.recent-images',
+    ];
+    const elements = selectors.map((selector) => ({
+      selector,
+      element: document.querySelector(selector),
+    }));
+    const problems: string[] = [];
+    if (document.documentElement.scrollWidth > window.innerWidth + 2) {
+      problems.push(
+        `document scrollWidth ${document.documentElement.scrollWidth} > ${window.innerWidth}`,
+      );
+    }
+    const rects: Array<{ selector: string; rect: DOMRect }> = [];
+    for (const { selector, element } of elements) {
+      if (!element) {
+        problems.push(`${selector} is missing`);
+        continue;
+      }
+      const rect = element.getBoundingClientRect();
+      rects.push({ selector, rect });
+      if (rect.width <= 0 || rect.height <= 0) {
+        problems.push(`${selector} has no visible area`);
+      }
+      if (rect.left < -2 || rect.right > window.innerWidth + 2) {
+        problems.push(`${selector} horizontally overflows: ${JSON.stringify(rect)}`);
+      }
+      if (element.scrollWidth > element.clientWidth + 2) {
+        problems.push(
+          `${selector} scrollWidth ${element.scrollWidth} > ${element.clientWidth}`,
+        );
+      }
+    }
+    for (let first = 0; first < rects.length; first += 1) {
+      for (let second = first + 1; second < rects.length; second += 1) {
+        const a = rects[first];
+        const b = rects[second];
+        const overlapWidth = Math.min(a.rect.right, b.rect.right) -
+          Math.max(a.rect.left, b.rect.left);
+        const overlapHeight = Math.min(a.rect.bottom, b.rect.bottom) -
+          Math.max(a.rect.top, b.rect.top);
+        if (overlapWidth > 2 && overlapHeight > 2) {
+          problems.push(`${a.selector} overlaps ${b.selector}`);
+        }
+      }
+    }
+    return problems;
+  });
+  expect(violations, `${viewport.width}x${viewport.height}`).toEqual([]);
 }
 
 function attachMainProcessLogs(
@@ -1807,6 +2092,242 @@ test.describe('SMO.H3 Studio end-to-end', () => {
     const submitted = comfyMock.submittedPrompts[previousCount];
     const promptNode = submitted.prompt['42'] as { inputs: { prompt: string } };
     expect(promptNode.inputs.prompt).toBe(editedPrompt);
+  });
+
+  test('multi-model image workbench：多模型切换、顺序批次、模板与最近图像通过真实 Electron 串联', async () => {
+    const testInfo = test.info();
+    const png = await sharp({
+      create: {
+        width: 512,
+        height: 512,
+        channels: 3,
+        background: { r: 32, g: 148, b: 112 },
+      },
+    }).png().toBuffer();
+    const modelDirectory = join(tempDirectory!, 'empty-image-models');
+
+    await app!.close();
+    app = undefined;
+    page = undefined;
+    await writeReadyEnvironment({
+      dataDirectory,
+      installRoot: join(tempDirectory!, 'environment'),
+      modelDirectory,
+      outputDirectory,
+    });
+    imageServiceProbeEntry = await createImageServiceProbeEntry();
+    app = await launchApp({
+      ...launchOptions,
+      appPath: imageServiceProbeEntry,
+      fileDialogPaths: [],
+    });
+    attachMainProcessLogs(app, mainProcessRaw);
+    app.on('window', (windowPage) =>
+      attachRendererLogs(windowPage, pageErrors, consoleErrors, rendererLogs),
+    );
+    page = await app.firstWindow();
+    await installMultiModelImageBackendProbe(app, {
+      outputDirectory,
+      pngBase64: png.toString('base64'),
+    });
+    await page.reload();
+    await expect(page).toHaveTitle('SMO.H3 Studio');
+
+    await page.click('#studio-image-button');
+    const imagePanel = page.locator('#image-main-panel');
+    await expect(imagePanel).toBeVisible();
+    await expect(imagePanel.getByLabel('当前模型')).toBeEnabled();
+    await expect(imagePanel.getByLabel('当前模型').locator('option')).toHaveCount(3);
+
+    await imagePanel.getByLabel('当前模型').selectOption('krea2-turbo');
+    await expect(page.locator('.image-model-ready')).toContainText('Krea 2 Turbo 已就绪');
+    await expect(page.locator('.image-model-metadata')).toContainText('Comfy-Org/Krea-2');
+    await expect(imagePanel.getByLabel('采样步数')).toHaveValue('8');
+    await imagePanel.getByLabel('生成数量').fill('3');
+    await imagePanel.getByLabel('种子方式').selectOption('increment');
+    await imagePanel.getByLabel('随机种子').fill('42');
+
+    const parametersBeforeTemplate = await page.evaluate(() => {
+      const value = (label: string): string => {
+        const element = Array.from(document.querySelectorAll('label'))
+          .find((candidate) => candidate.textContent === label)
+          ?.control as HTMLInputElement | HTMLSelectElement | null;
+        if (!element) throw new Error(`Missing field ${label}`);
+        return element.value;
+      };
+      return {
+        model: value('当前模型'),
+        count: value('生成数量'),
+        seedMode: value('种子方式'),
+        seed: value('随机种子'),
+        steps: value('采样步数'),
+        aspect: value('图像比例'),
+        resolution: value('分辨率'),
+      };
+    });
+    await imagePanel.getByLabel('选择模板').selectOption('product');
+    await imagePanel.getByRole('button', { name: '应用模板', exact: true }).click();
+    const templatePrompt = '简洁背景的产品商业摄影，主体完整，材质清晰，柔和棚拍光，构图留白';
+    await expect(imagePanel.getByLabel('图像提示词')).toHaveValue(templatePrompt);
+    expect(await page.evaluate(() => {
+      const value = (label: string): string => {
+        const element = Array.from(document.querySelectorAll('label'))
+          .find((candidate) => candidate.textContent === label)
+          ?.control as HTMLInputElement | HTMLSelectElement | null;
+        if (!element) throw new Error(`Missing field ${label}`);
+        return element.value;
+      };
+      return {
+        model: value('当前模型'),
+        count: value('生成数量'),
+        seedMode: value('种子方式'),
+        seed: value('随机种子'),
+        steps: value('采样步数'),
+        aspect: value('图像比例'),
+        resolution: value('分辨率'),
+      };
+    })).toEqual(parametersBeforeTemplate);
+    expect(comfyMock.submittedPrompts).toHaveLength(0);
+
+    await imagePanel.getByRole('button', { name: '生成图像' }).click();
+    await expect(imagePanel.getByLabel('当前批次进度')).toContainText('3 / 3');
+    await expect(imagePanel.getByLabel('当前批次进度')).toContainText('已完成 3 张');
+    expect(comfyMock.submittedPrompts).toHaveLength(3);
+    expect(comfyMock.submittedPrompts.map((entry) =>
+      (entry.prompt as ComfyGraph)['3'].inputs.seed,
+    )).toEqual([42, 43, 44]);
+    for (const entry of comfyMock.submittedPrompts) {
+      const graph = entry.prompt as ComfyGraph;
+      expect(graph['11'].inputs.type).toBe('krea2');
+      expect(graph['3'].inputs.steps).toBe(8);
+      expect(graph['6'].inputs.text).toBe(templatePrompt);
+      expect(graph['14'].inputs.format).toBe('png');
+    }
+
+    const probeAfterKrea = await readMultiModelImageProbe(app);
+    expect(probeAfterKrea.submissions.map((entry) => entry.activeJobsAtSubmit))
+      .toEqual([1, 1, 1]);
+    expect(probeAfterKrea.submissions.map((entry) => entry.activeWaitsAtSubmit))
+      .toEqual([0, 0, 0]);
+    expect(probeAfterKrea.maxActiveWaits).toBe(1);
+    expect(probeAfterKrea.completionOrder).toEqual(
+      probeAfterKrea.submissions.map((entry) => entry.workId),
+    );
+    expect(new Set(probeAfterKrea.submissions.map((entry) => entry.promptId)).size)
+      .toBe(3);
+
+    const kreaWorks = (await page.evaluate(
+      () => (window as unknown as SmoGlobal).smo.works.list(),
+    )).filter((work) => work.mode === 'image').sort(
+      (left, right) => Number(left.metadata?.batchIndex) - Number(right.metadata?.batchIndex),
+    );
+    expect(kreaWorks).toHaveLength(3);
+    expect(new Set(kreaWorks.map((work) => work.id)).size).toBe(3);
+    expect(new Set(kreaWorks.map((work) => work.outputPath)).size).toBe(3);
+    expect(kreaWorks.map((work) => work.status)).toEqual(['done', 'done', 'done']);
+    expect(kreaWorks.map((work) => work.metadata?.batchIndex)).toEqual([1, 2, 3]);
+    expect(kreaWorks.map((work) => work.metadata?.batchTotal)).toEqual([3, 3, 3]);
+    expect(kreaWorks.map((work) => work.metadata?.batchBaseSeed)).toEqual([42, 42, 42]);
+    expect(kreaWorks.map((work) => work.metadata?.batchSeedMode)).toEqual([
+      'increment',
+      'increment',
+      'increment',
+    ]);
+    expect(new Set(kreaWorks.map((work) => work.metadata?.batchId)).size).toBe(1);
+    expect(kreaWorks[0].metadata?.batchId).toBeTruthy();
+    for (const work of kreaWorks) {
+      expect(work.metadata?.modelId).toBe('krea2-turbo');
+      expect(work.metadata?.workflowVersion).toBe('krea2-turbo.json');
+      expect(work.outputPath).toBeTruthy();
+      expect(existsSync(work.outputPath!)).toBe(true);
+      expect(await sharp(work.outputPath!).metadata()).toMatchObject({ format: 'png' });
+    }
+
+    await imagePanel.getByLabel('当前模型').selectOption('anima-turbo');
+    await expect(page.locator('.image-model-ready')).toContainText('Anima Turbo 已就绪');
+    await expect(page.locator('.image-model-metadata')).toContainText('circlestone-labs/Anima');
+    await imagePanel.getByLabel('生成数量').fill('1');
+    await imagePanel.getByRole('button', { name: '生成图像' }).click();
+    await expect(imagePanel.getByLabel('当前批次进度')).toContainText('1 / 1');
+    await expect(imagePanel.getByLabel('当前批次进度')).toContainText('已完成 1 张');
+    expect(comfyMock.submittedPrompts).toHaveLength(4);
+    const lastGraph = comfyMock.submittedPrompts.at(-1)!.prompt as ComfyGraph;
+    expect(lastGraph['71'].inputs.type).toBe('stable_diffusion');
+    expect(lastGraph['76'].inputs.steps).toBe(8);
+    expect(lastGraph['75'].inputs.text).toBe(
+      'worst quality, low quality, score_1, score_2, score_3, blurry, jpeg artifacts, sepia',
+    );
+    expect(lastGraph['77'].inputs.text).toBe(templatePrompt);
+    expect(lastGraph['79'].inputs.format).toBe('png');
+
+    const worksAfterAnima = await page.evaluate(
+      () => (window as unknown as SmoGlobal).smo.works.list(),
+    );
+    expect(worksAfterAnima.filter((work) => work.mode === 'image')).toHaveLength(4);
+    const animaWork = worksAfterAnima.find(
+      (work) => work.metadata?.modelId === 'anima-turbo',
+    );
+    expect(animaWork).toMatchObject({
+      status: 'done',
+      metadata: {
+        modelId: 'anima-turbo',
+        workflowVersion: 'anima-turbo.json',
+        batchIndex: 1,
+        batchTotal: 1,
+      },
+    });
+
+    const recentKrea = page.locator('.recent-image-item').filter({
+      hasText: kreaWorks[0].id,
+    });
+    await expect(recentKrea).toBeVisible();
+    await recentKrea.getByRole('button', { name: '收藏', exact: true }).click();
+    await expect(recentKrea.getByRole('button', { name: '取消收藏', exact: true }))
+      .toBeVisible();
+    await imagePanel.getByRole('button', { name: '已收藏', exact: true }).click();
+    await expect(page.locator('.recent-image-item')).toHaveCount(1);
+    await recentKrea.getByRole('button', { name: '复用参数', exact: true }).click();
+    await expect(imagePanel.getByLabel('当前模型')).toHaveValue('krea2-turbo');
+    await expect(imagePanel.getByLabel('图像提示词')).toHaveValue(templatePrompt);
+    await expect(imagePanel.getByLabel('生成数量')).toHaveValue('3');
+    await expect(imagePanel.getByLabel('种子方式')).toHaveValue('increment');
+    await expect(imagePanel.getByLabel('随机种子')).toHaveValue('42');
+    await expect(imagePanel.getByLabel('采样步数')).toHaveValue('8');
+    await expect(imagePanel.getByLabel('分辨率')).toHaveValue('reuse');
+    expect(comfyMock.submittedPrompts).toHaveLength(4);
+    expect(await page.evaluate(
+      () => (window as unknown as SmoGlobal).smo.works.list(),
+    )).toHaveLength(4);
+
+    await imagePanel.getByRole('button', { name: '打开输出目录', exact: true }).click();
+    await expect.poll(async () =>
+      (await readMultiModelImageProbe(app!)).revealRequests,
+    ).toEqual([null]);
+    expect(comfyMock.submittedPrompts).toHaveLength(4);
+    await expect.poll(() => recentKrea.locator('img').evaluate(
+      (element) => (element as HTMLImageElement).naturalWidth,
+    )).toBeGreaterThan(0);
+
+    for (const viewport of [
+      { width: 1280, height: 820 },
+      { width: 960, height: 640 },
+    ]) {
+      await setViewport(app, page, viewport.width, viewport.height);
+      await page.locator('.main-content').evaluate((element) => {
+        element.scrollTo({ top: 0, left: 0 });
+      });
+      await assertMultiModelImageLayout(page, viewport);
+      const screenshot = testInfo.outputPath(
+        `multi-model-image-${viewport.width}x${viewport.height}.png`,
+      );
+      await page.screenshot({ path: screenshot });
+      await assertNonBlankScreenshot(screenshot);
+    }
+
+    const finalProbe = await readMultiModelImageProbe(app);
+    expect(finalProbe.installRequests).toEqual([]);
+    expect(finalProbe.submissions).toHaveLength(4);
+    expect(await readdir(modelDirectory, { recursive: true })).toEqual([]);
   });
 
   for (const scenario of [
