@@ -258,6 +258,7 @@ export interface MediaComponentServiceOptions {
   manifest?: unknown;
   downloadFile?: typeof defaultDownloadFile;
   downloadRetryDelay?: (attempt: number) => Promise<void>;
+  downloadSourcePolicy?: 'mirror-fallback' | 'official-only';
 }
 
 export interface ImageRuntimeInspectionContext {
@@ -606,8 +607,9 @@ export class MediaComponentService {
       const destination = this.destination(component, file, modelDirectory);
       this.setState(id, { currentFile: file.path });
       const hostname = new URL(file.url).hostname;
-      const availableSources =
-        hostname === 'huggingface.co'
+      const availableSources = this.options.downloadSourcePolicy === 'official-only'
+        ? [file.url]
+        : hostname === 'huggingface.co'
           ? modelDownloadUrls(file)
           : hostname === 'github.com'
             ? runtimeDownloadUrls(file.url)

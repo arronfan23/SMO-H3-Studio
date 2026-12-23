@@ -19,9 +19,10 @@ import {
 import type { ImageRuntimeInspection } from '../../src/main/environment-setup';
 import { ImageModelService } from '../../src/main/image-model-service';
 import { MediaComponentService } from '../../src/main/media-components';
-import type {
-  ImageModelDefinition,
-  ImageModelId,
+import {
+  loadImageModelRegistry,
+  type ImageModelDefinition,
+  type ImageModelId,
 } from '../../src/shared/image-models';
 
 type DownloadFile = typeof realDownloadFile;
@@ -241,6 +242,60 @@ describe('ImageModelService', () => {
       await writeFile(path, data);
     }
   }
+
+  test.each(['krea2-turbo', 'anima-turbo'] as const)(
+    '%s installs only from its official registry file URLs',
+    async (modelId) => {
+      const definitions = loadImageModelRegistry();
+      const download: DownloadFile = async (options) => ({
+        resumed: false,
+        bytes: options.expectedSize,
+        sha256: options.expectedSha256,
+      });
+      const harness = createHarness({ definitions, download });
+      const definition = definitions.find((model) => model.id === modelId)!;
+
+      await harness.service.install(modelId);
+
+      const requestedUrls = harness.download.mock.calls.map(([options]) => options.url);
+      expect(requestedUrls).toEqual(definition.files.map((file) => file.url));
+      expect(requestedUrls.every((url) => {
+        const parsed = new URL(url);
+        return parsed.protocol === 'https:' && parsed.hostname === 'huggingface.co';
+      })).toBe(true);
+      expect(requestedUrls.some((url) => url.includes('hf-mirror'))).toBe(false);
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each(['krea2-turbo', 'anima-turbo'] as const)(
+    '%s does not reuse an interrupted hf-mirror source',
+    async (modelId) => {
+      const definitions = loadImageModelRegistry();
+      const download: DownloadFile = async (options) => ({
+        resumed: false,
+        bytes: options.expectedSize,
+        sha256: options.expectedSha256,
+      });
+      const harness = createHarness({ definitions, download });
+      const definition = definitions.find((model) => model.id === modelId)!;
+      const firstFile = definition.files[0];
+      const officialUrl = new URL(firstFile.url);
+      const fileDestination = destination(firstFile.path);
+      await mkdir(dirname(fileDestination), { recursive: true });
+      await writeFile(
+        `${fileDestination}.part.source`,
+        `https://hf-mirror.com${officialUrl.pathname}${officialUrl.search}`,
+      );
+
+      await harness.service.install(modelId);
+
+      const requestedUrls = harness.download.mock.calls.map(([options]) => options.url);
+      expect(requestedUrls).toEqual(definition.files.map((file) => file.url));
+      expect(requestedUrls.some((url) => url.includes('hf-mirror'))).toBe(false);
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
 
   test('restores offline, cancels with a resumable partial, and keeps model states independent', async () => {
     const started = deferred();

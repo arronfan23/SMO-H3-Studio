@@ -78,6 +78,7 @@ export class ImageModelService {
           },
           inspectImageRuntime: (context) =>
             options.inspectImageRuntime(definition, context),
+          downloadSourcePolicy: 'official-only',
           ...(options.downloadFile ? { downloadFile: options.downloadFile } : {}),
           ...(options.downloadRetryDelay
             ? { downloadRetryDelay: options.downloadRetryDelay }
