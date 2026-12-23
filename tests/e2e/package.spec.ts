@@ -16,6 +16,11 @@ import { seedAvatar } from '../fixtures/seed-avatar';
 import { startComfyMock } from '../fixtures/mock-comfy';
 import { startLlmMock } from '../fixtures/mock-llm';
 import { writeReadyEnvironment } from '../fixtures/ready-environment';
+import {
+  PACKAGE_TEST_API_KEY as TEST_LLM_API_KEY,
+  scanSensitiveAsar,
+  scanSensitiveFiles,
+} from '../fixtures/sensitive-files';
 import { DEFAULT_MODEL_DIRECTORY } from '../../src/shared/generation-options';
 import type { SmoApi } from '../../src/shared/ipc';
 
@@ -26,7 +31,6 @@ const RELEASE_DIRECTORY = resolve(
   process.env.SMO_RELEASE_DIRECTORY ?? 'release',
 );
 const SHORTCUT_SCRIPT = join(PROJECT_ROOT, 'scripts', 'create-shortcut.ps1');
-const TEST_LLM_API_KEY = 'smo-package-test-key';
 const AVATAR_NAME = 'PKG Test Avatar';
 const SINGLE_INSTANCE_TEST_TITLE =
   'second packaged process exits after waking the existing window during startup';
@@ -264,48 +268,6 @@ async function removeTempDirectory(directory: string): Promise<void> {
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
   }
-}
-
-async function scanSensitiveFiles(root: string): Promise<string[]> {
-  const violations: string[] = [];
-  const walk = async (directory: string): Promise<void> => {
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      const full = join(directory, entry.name);
-      if (entry.isDirectory()) {
-        if (['test-results', '.worktrees', '.venv', '__pycache__'].includes(entry.name)) {
-          violations.push(full);
-        } else {
-          await walk(full);
-        }
-        continue;
-      }
-      const lower = entry.name.toLowerCase();
-      if (/\.(sqlite|sqlite3|db|log)$/.test(lower)) {
-        violations.push(full);
-      }
-      if (/\.(safetensors|gguf|ckpt|pt|pth|onnx|tflite|pb|bin)$/.test(lower)) {
-        violations.push(full);
-      }
-      if (/\.(mp4|webm|mov|wav|mp3|flac|ogg|m4a|aac|opus)$/.test(lower)) {
-        violations.push(full);
-      }
-      const normalized = full.replaceAll('\\', '/');
-      if (
-        /\.(png|jpe?g|webp|gif|bmp|ico)$/.test(lower) &&
-        !normalized.includes('/resources/brand/')
-      ) {
-        violations.push(full);
-      }
-      if (/\.(md|txt|json|js|ts|yaml|yml|html|css|py|toml|lock)$/.test(lower)) {
-        const content = await readFile(full, 'utf8');
-        if (content.includes(TEST_LLM_API_KEY)) {
-          violations.push(`${full} (contains test API key)`);
-        }
-      }
-    }
-  };
-  await walk(root);
-  return violations;
 }
 
 function attachMainProcessLogs(
@@ -919,7 +881,10 @@ test.describe('SMO.H3 Studio portable package', () => {
       deleted: null,
     });
 
-    expect(await scanSensitiveFiles(packagedResourcesPath)).toEqual([]);
+    expect(await Promise.all([
+      scanSensitiveFiles(packagedResourcesPath),
+      scanSensitiveAsar(join(packagedResourcesPath, 'app.asar')),
+    ])).toEqual([[], []]);
   });
 
   test('packaged app shows the current version release notes instead of generic fallback', async () => {

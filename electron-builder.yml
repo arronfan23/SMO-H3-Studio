@@ -5,6 +5,14 @@ directories:
 npmRebuild: false
 files:
   - dist/**
+  - "!**/test/**"
+  - "!**/tests/**"
+  - "!**/__tests__/**"
+  - "!**/test-results/**"
+  - "!**/playwright-report/**"
+  - "!**/__pycache__/**"
+  - "!**/.worktrees/**"
+  - "!**/.venv/**"
 asarUnpack:
   - node_modules/@anthropic-ai/claude-agent-sdk/**/*
   - node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/**/*
