@@ -220,7 +220,17 @@ describe('electron-builder configuration', () => {
     const config = await readBuilderConfig();
 
     expect(config.directories?.output).toBe('release');
-    expect(config.files).toEqual(['dist/**']);
+    expect(config.files).toContain('dist/**');
+    expect(config.files).toEqual(expect.arrayContaining([
+      '!**/test/**',
+      '!**/tests/**',
+      '!**/__tests__/**',
+      '!**/test-results/**',
+      '!**/playwright-report/**',
+      '!**/__pycache__/**',
+      '!**/.worktrees/**',
+      '!**/.venv/**',
+    ]));
   });
 
   test('externalizes brand, workflow, and skill resources', async () => {
