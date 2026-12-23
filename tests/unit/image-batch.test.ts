@@ -19,6 +19,7 @@ import type { ImageWorkflowGraph } from '../../src/main/image-workflow';
 import { JobCoordinator, type JobEvent } from '../../src/main/jobs';
 import { MediaRegistry } from '../../src/main/media';
 import { Store } from '../../src/main/store';
+import { parseImageReuseParameters } from '../../src/shared/image-reuse';
 import { loadImageModelRegistry } from '../../src/shared/image-models';
 import type {
   ImageGenerationRequest,
@@ -226,6 +227,62 @@ afterEach(async () => {
 });
 
 describe('ImageBatchCoordinator', () => {
+  test.each([
+    {
+      seedMode: 'increment' as const,
+      baseSeed: 42,
+      itemSeeds: [42, 43, 44],
+    },
+    {
+      seedMode: 'random' as const,
+      baseSeed: 987654,
+      itemSeeds: [7, 2 ** 48, 99],
+    },
+  ])('reuses the original $seedMode batch seed from real first and later work snapshots', async ({
+    seedMode,
+    baseSeed,
+    itemSeeds,
+  }) => {
+    let seedIndex = 0;
+    const randomSeed = vi.fn(() => itemSeeds[seedIndex++]);
+    const harness = await createHarness({ randomSeed });
+
+    const started = await harness.coordinator.start(request({
+      seed: baseSeed,
+      seedMode,
+      batchCount: 3,
+    }));
+    await expect(started.completion).resolves.toMatchObject({
+      seeds: itemSeeds,
+      completed: 3,
+      current: 3,
+    });
+    const works = batchWorks(harness.store, started.batchId);
+    expect(works.map((work) => work.metadata?.batchIndex)).toEqual([1, 2, 3]);
+    expect(works.map((work) => work.metadata?.request)).toMatchObject(
+      itemSeeds.map((seed) => ({ seed, batchCount: 1, seedMode: 'increment' })),
+    );
+
+    const reused = works.map((work) => parseImageReuseParameters(work));
+
+    expect(reused.map((parameters) => ({
+      seed: parameters.seed,
+      seedMode: parameters.seedMode,
+      batchCount: parameters.batchCount,
+    }))).toEqual(works.map(() => ({
+      seed: baseSeed,
+      seedMode,
+      batchCount: 3,
+    })));
+    for (const work of works) {
+      expect(work.metadata).toMatchObject({
+        batchBaseSeed: baseSeed,
+        batchSeedMode: seedMode,
+        batchTotal: 3,
+      });
+    }
+  });
+
   test('returns the first work id immediately, then runs increment seeds in strict terminal order', async () => {
     const harness = await createHarness({ gateCount: 3 });
     let completionSettled = false;

@@ -48,8 +48,13 @@ export function parseImageReuseParameters(work: Work): ImageReuseParameters {
     return invalidSnapshot();
   }
 
-  const seedMode = request.seedMode ?? 'increment';
-  if (seedMode !== 'increment' && seedMode !== 'random') {
+  const seed = work.metadata?.batchBaseSeed ?? request.seed;
+  const seedMode = work.metadata?.batchSeedMode ?? request.seedMode ?? 'increment';
+  if (
+    !Number.isSafeInteger(seed) ||
+    Number(seed) < 0 ||
+    (seedMode !== 'increment' && seedMode !== 'random')
+  ) {
     return invalidSnapshot();
   }
   const references = request.referenceImagePaths ?? [];
@@ -72,7 +77,7 @@ export function parseImageReuseParameters(work: Work): ImageReuseParameters {
     width: request.width,
     height: request.height,
     steps: request.steps,
-    seed: request.seed as number,
+    seed: seed as number,
     seedMode,
     referenceImagePaths: [...references] as string[],
     batchCount,

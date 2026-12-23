@@ -6124,6 +6124,102 @@ describe('settings page LLM configuration', () => {
 });
 
 describe('works page actions', () => {
+  test('收藏使在途列表失效，旧收藏响应不会覆盖 running 和 progress', async () => {
+    const running = createWork({
+      id: 'favorite-race-running',
+      avatarId: null,
+      mode: 'image',
+      status: 'running',
+      outputPath: null,
+      metadata: {
+        favorite: false,
+        progress: { value: 2, max: 10 },
+      },
+    });
+    const staleList = deferred<Work[]>();
+    const favoriteResponse = deferred<Work>();
+    const refreshedList = deferred<Work[]>();
+    smo.works.list
+      .mockResolvedValueOnce([running])
+      .mockReturnValueOnce(staleList.promise)
+      .mockReturnValueOnce(refreshedList.promise)
+      .mockResolvedValue([running]);
+    smo.works.setFavorite.mockReturnValue(favoriteResponse.promise);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: '我的作品' }));
+    const card = (await screen.findByText(running.id)).closest('article') as HTMLElement;
+    expect(within(card).getByText('运行中（running）')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+    await waitFor(() => expect(smo.works.list).toHaveBeenCalledTimes(2));
+    fireEvent.click(within(card).getByRole('button', { name: '收藏' }));
+    await act(async () => {
+      staleList.resolve([createWork({
+        ...running,
+        status: 'done',
+        metadata: { favorite: false, progress: { value: 10, max: 10 } },
+      })]);
+    });
+    expect(within(card).getByText('运行中（running）')).toBeInTheDocument();
+
+    await act(async () => {
+      favoriteResponse.resolve(createWork({
+        ...running,
+        status: 'done',
+        metadata: { favorite: true, progress: { value: 10, max: 10 } },
+      }));
+    });
+    await within(card).findByRole('button', { name: '取消收藏' });
+    expect(within(card).getByText('运行中（running）')).toBeInTheDocument();
+    expect(within(card).getByRole('progressbar', {
+      name: `生成进度 ${running.id}`,
+    })).toHaveAttribute('aria-valuenow', '20');
+    await waitFor(() => expect(smo.works.list).toHaveBeenCalledTimes(3));
+
+    await act(async () => {
+      refreshedList.resolve([createWork({
+        ...running,
+        metadata: { favorite: true, progress: { value: 3, max: 10 } },
+      })]);
+    });
+    await waitFor(() => expect(within(card).getByRole('progressbar', {
+      name: `生成进度 ${running.id}`,
+    })).toHaveAttribute('aria-valuenow', '30'));
+  });
+
+  test('连续刷新只接受最新列表响应', async () => {
+    const initial = createWork({
+      id: 'refresh-race',
+      avatarId: null,
+      mode: 'image',
+      status: 'done',
+      title: '初始快照',
+    });
+    const older = deferred<Work[]>();
+    const newer = deferred<Work[]>();
+    smo.works.list
+      .mockResolvedValueOnce([initial])
+      .mockReturnValueOnce(older.promise)
+      .mockReturnValueOnce(newer.promise);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: '我的作品' }));
+    await screen.findByRole('heading', { name: '初始快照' });
+
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+    await waitFor(() => expect(smo.works.list).toHaveBeenCalledTimes(3));
+    await act(async () => {
+      newer.resolve([{ ...initial, title: '最新快照' }]);
+    });
+    expect(await screen.findByRole('heading', { name: '最新快照' })).toBeInTheDocument();
+
+    await act(async () => {
+      older.resolve([{ ...initial, title: '过期快照' }]);
+    });
+    expect(screen.getByRole('heading', { name: '最新快照' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '过期快照' })).not.toBeInTheDocument();
+  });
+
   test('图像作品支持收藏、取消收藏、收藏组合筛选和受控下载', async () => {
     const favorite = createWork({
       id: 'favorite-image',

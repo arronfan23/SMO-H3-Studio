@@ -461,6 +461,8 @@ export function createImageGenerationHandler(
             batchId: executionOptions.imageBatch.id,
             batchIndex: executionOptions.imageBatch.index,
             batchTotal: executionOptions.imageBatch.total,
+            batchBaseSeed: executionOptions.imageBatch.baseSeed,
+            batchSeedMode: executionOptions.imageBatch.seedMode,
           }),
       ...(originalRetryOf === undefined ? {} : { retryOf: originalRetryOf }),
     };

@@ -53,7 +53,13 @@ import type {
 export interface GenerationExecutionOptions {
   workflowPath?: string;
   /** Main-process-only metadata and terminal notification for image batches. */
-  imageBatch?: { id: string; index: number; total: number };
+  imageBatch?: {
+    id: string;
+    index: number;
+    total: number;
+    baseSeed: number;
+    seedMode: 'increment' | 'random';
+  };
   onSettled?: (error?: unknown) => void;
 }
 

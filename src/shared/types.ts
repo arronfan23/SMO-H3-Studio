@@ -221,6 +221,9 @@ export interface WorkMetadata {
   batchId?: string;
   batchIndex?: number;
   batchTotal?: number;
+  /** Original batch inputs retained separately from each item's retry request. */
+  batchBaseSeed?: number;
+  batchSeedMode?: 'increment' | 'random';
   /** Sanitized request snapshot kept for retry; written when the work is queued. */
   request?: GenerationRequest;
   /** Workflow identifier (frozen filename or explicit path) used for retry. */

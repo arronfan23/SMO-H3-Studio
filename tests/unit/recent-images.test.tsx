@@ -26,6 +26,8 @@ function createImageWork(overrides: Partial<Work> = {}): Work {
       batchId: 'batch-1',
       batchIndex: 2,
       batchTotal: 3,
+      batchBaseSeed: 123000,
+      batchSeedMode: 'random',
       request: {
         mode: 'image',
         modelId: 'anima-turbo',
@@ -35,7 +37,7 @@ function createImageWork(overrides: Partial<Work> = {}): Work {
         steps: 31,
         seed: 123456,
         batchCount: 1,
-        seedMode: 'random',
+        seedMode: 'increment',
         referenceImagePaths: [],
         retryOf: 'older-work',
       },
@@ -109,6 +111,8 @@ describe('RecentImagesPanel', () => {
       modelId: 'anima-turbo',
       prompt: '玻璃温室里的晨光',
       batchCount: 3,
+      seed: 123000,
+      seedMode: 'random',
     }));
     expect(smo.jobs.start).not.toHaveBeenCalled();
 
@@ -193,6 +197,70 @@ describe('RecentImagesPanel', () => {
     smo.works.list.mockRejectedValueOnce(new Error('历史数据库暂时不可用'));
     render(<RecentImagesPanel active onReuse={vi.fn()} onOpenWorks={vi.fn()} />);
     expect(await screen.findByRole('alert')).toHaveTextContent('历史数据库暂时不可用');
+  });
+
+  test('收藏使在途列表失效，收藏响应只合并 favorite 并保留 running 状态', async () => {
+    const running = createImageWork({
+      status: 'running',
+      outputPath: null,
+      completedAt: null,
+      metadata: {
+        ...createImageWork().metadata,
+        favorite: false,
+        progress: { value: 2, max: 10 },
+      },
+    });
+    const staleList = deferred<Work[]>();
+    const favoriteResponse = deferred<Work>();
+    const refreshedList = deferred<Work[]>();
+    smo.works.list
+      .mockResolvedValueOnce([running])
+      .mockReturnValueOnce(staleList.promise)
+      .mockReturnValueOnce(refreshedList.promise)
+      .mockResolvedValue([running]);
+    smo.works.setFavorite.mockReturnValue(favoriteResponse.promise);
+    const view = render(
+      <RecentImagesPanel active syncRevision={0} onReuse={vi.fn()} onOpenWorks={vi.fn()} />,
+    );
+    const item = (await screen.findByText(running.id)).closest('li') as HTMLElement;
+    expect(within(item).getByText('运行中（running）')).toBeInTheDocument();
+
+    view.rerender(
+      <RecentImagesPanel active syncRevision={1} onReuse={vi.fn()} onOpenWorks={vi.fn()} />,
+    );
+    await waitFor(() => expect(smo.works.list).toHaveBeenCalledTimes(2));
+    fireEvent.click(within(item).getByRole('button', { name: '收藏' }));
+
+    await act(async () => {
+      staleList.resolve([createImageWork({
+        status: 'done',
+        metadata: { ...running.metadata, favorite: false },
+      })]);
+    });
+    expect(within(item).getByText('运行中（running）')).toBeInTheDocument();
+
+    await act(async () => {
+      favoriteResponse.resolve(createImageWork({
+        status: 'done',
+        metadata: {
+          ...running.metadata,
+          favorite: true,
+          progress: { value: 10, max: 10 },
+        },
+      }));
+    });
+    await within(item).findByRole('button', { name: '取消收藏' });
+    expect(within(item).getByText('运行中（running）')).toBeInTheDocument();
+    await waitFor(() => expect(smo.works.list).toHaveBeenCalledTimes(3));
+
+    await act(async () => {
+      refreshedList.resolve([{
+        ...running,
+        metadata: { ...running.metadata, favorite: true },
+      }]);
+    });
+    expect(within(item).getByText('运行中（running）')).toBeInTheDocument();
+    expect(within(item).getByRole('button', { name: '取消收藏' })).toBeInTheDocument();
   });
 });
 

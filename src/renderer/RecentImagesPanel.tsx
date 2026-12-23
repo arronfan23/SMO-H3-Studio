@@ -108,6 +108,7 @@ export function RecentImagesPanel({
   const [favoritePending, setFavoritePending] = useState<Set<string>>(new Set());
   const mountedRef = useRef(false);
   const latestRequestRef = useRef(0);
+  const pendingListRequestsRef = useRef(0);
   const refreshActive = active && documentVisible && !document.hidden;
   const activeRef = useRef(refreshActive);
   activeRef.current = refreshActive;
@@ -129,6 +130,7 @@ export function RecentImagesPanel({
   const refresh = useCallback(async (): Promise<void> => {
     if (!activeRef.current || document.hidden) return;
     const requestId = ++latestRequestRef.current;
+    pendingListRequestsRef.current += 1;
     try {
       const result = await window.smo.works.list();
       if (
@@ -149,6 +151,7 @@ export function RecentImagesPanel({
         setError(errorMessage(refreshError));
       }
     } finally {
+      pendingListRequestsRef.current = Math.max(0, pendingListRequestsRef.current - 1);
       if (mountedRef.current && latestRequestRef.current === requestId) {
         setLoading(false);
       }
@@ -185,6 +188,8 @@ export function RecentImagesPanel({
 
   const toggleFavorite = async (work: Work): Promise<void> => {
     if (favoritePending.has(work.id)) return;
+    const invalidatedList = pendingListRequestsRef.current > 0;
+    latestRequestRef.current += 1;
     setError(null);
     setFavoritePending((current) => new Set(current).add(work.id));
     try {
@@ -193,9 +198,19 @@ export function RecentImagesPanel({
         work.metadata?.favorite !== true,
       );
       if (mountedRef.current && activeRef.current) {
+        const refreshRequired = invalidatedList || pendingListRequestsRef.current > 0;
         setWorks((current) => current.map((candidate) =>
-          candidate.id === updated.id ? updated : candidate,
+          candidate.id === work.id
+            ? {
+                ...candidate,
+                metadata: {
+                  ...candidate.metadata,
+                  favorite: updated.metadata?.favorite === true,
+                },
+              }
+            : candidate,
         ));
+        if (refreshRequired) void refresh();
       }
     } catch (favoriteError) {
       if (mountedRef.current && activeRef.current) {

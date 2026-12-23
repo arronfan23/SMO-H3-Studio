@@ -1064,7 +1064,15 @@ describe('image progress, completion, and cancellation', () => {
 
     const result = await harness.startImage(
       { ...harness.request, batchCount: 1, seedMode: 'increment' },
-      { imageBatch: { id: 'favorite-batch', index: 1, total: 2 } },
+      {
+        imageBatch: {
+          id: 'favorite-batch',
+          index: 1,
+          total: 2,
+          baseSeed: harness.request.seed,
+          seedMode: 'increment',
+        },
+      },
     );
     try {
       await waitingForCompletion.promise;
@@ -1123,7 +1131,13 @@ describe('image progress, completion, and cancellation', () => {
     const result = await harness.startImage(
       { ...harness.request, batchCount: 1, seedMode: 'increment' },
       {
-        imageBatch: { id: 'batch-1', index: 2, total: 3 },
+        imageBatch: {
+          id: 'batch-1',
+          index: 2,
+          total: 3,
+          baseSeed: harness.request.seed,
+          seedMode: 'increment',
+        },
         onSettled,
       },
     );

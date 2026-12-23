@@ -151,6 +151,8 @@ export function WorksPage({
   const [renaming, setRenaming] = useState(false);
   const [renameError, setRenameError] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const latestRequestRef = useRef(0);
+  const pendingListRequestsRef = useRef(0);
   const deleteTriggerRef = useRef<HTMLButtonElement | null>(null);
   const renameTriggerRef = useRef<HTMLButtonElement | null>(null);
   const pageRef = useRef<HTMLDivElement | null>(null);
@@ -159,21 +161,26 @@ export function WorksPage({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      latestRequestRef.current += 1;
     };
   }, []);
 
   const refresh = useCallback(async (): Promise<void> => {
+    const requestId = ++latestRequestRef.current;
+    pendingListRequestsRef.current += 1;
     try {
       const result = await window.smo.works.list();
-      if (!mountedRef.current) {
+      if (!mountedRef.current || latestRequestRef.current !== requestId) {
         return;
       }
       setWorks(result);
       setError(null);
     } catch (refreshError) {
-      if (mountedRef.current) {
+      if (mountedRef.current && latestRequestRef.current === requestId) {
         setError(errorMessage(refreshError));
       }
+    } finally {
+      pendingListRequestsRef.current = Math.max(0, pendingListRequestsRef.current - 1);
     }
   }, []);
 
@@ -291,6 +298,8 @@ export function WorksPage({
 
   const toggleFavorite = async (work: Work): Promise<void> => {
     if (favoritePending.has(work.id)) return;
+    const invalidatedList = pendingListRequestsRef.current > 0;
+    latestRequestRef.current += 1;
     setFavoritePending((current) => new Set(current).add(work.id));
     setRetryError((current) => ({ ...current, [work.id]: '' }));
     try {
@@ -299,9 +308,19 @@ export function WorksPage({
         work.metadata?.favorite !== true,
       );
       if (mountedRef.current) {
+        const refreshRequired = invalidatedList || pendingListRequestsRef.current > 0;
         setWorks((current) => current.map((candidate) =>
-          candidate.id === updated.id ? updated : candidate,
+          candidate.id === work.id
+            ? {
+                ...candidate,
+                metadata: {
+                  ...candidate.metadata,
+                  favorite: updated.metadata?.favorite === true,
+                },
+              }
+            : candidate,
         ));
+        if (refreshRequired) void refresh();
       }
     } catch (favoriteError) {
       if (mountedRef.current) {

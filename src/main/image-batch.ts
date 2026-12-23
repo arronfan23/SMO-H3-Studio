@@ -211,7 +211,13 @@ export class ImageBatchCoordinator {
             },
             {
               ...executionOptions,
-              imageBatch: { id: record.id, index, total: record.state.total },
+              imageBatch: {
+                id: record.id,
+                index,
+                total: record.state.total,
+                baseSeed: input.seed,
+                seedMode: input.seedMode ?? 'increment',
+              },
               onSettled: (error?: unknown) => {
                 try {
                   executionOptions.onSettled?.(error);
