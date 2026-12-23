@@ -829,6 +829,7 @@ export function createImageGenerationHandler(
     };
 
     try {
+      executionOptions.onWorkCreated?.(workId);
       void jobCoordinator
         .enqueue({
           id: workId,

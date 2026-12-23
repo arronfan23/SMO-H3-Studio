@@ -1,6 +1,6 @@
 // @vitest-environment node
 
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -110,6 +110,7 @@ interface HarnessOptions {
   randomSeed?: () => number;
   onEvent?: (event: JobEvent) => void;
   startImage?: ImageBatchCoordinatorOptions['startImage'];
+  mediaRegistry?: ImageGenerationHandlerOptions['mediaRegistry'];
   notReadyOnCheck?: number;
   errorReporter?: (error: unknown) => void;
 }
@@ -151,7 +152,7 @@ async function createHarness(options: HarnessOptions = {}) {
   const imageGenerationOptions = {
     store,
     comfy,
-    mediaRegistry,
+    mediaRegistry: options.mediaRegistry ?? mediaRegistry,
     imageModels: {
       list: () => loadImageModelRegistry(),
       getState: (modelId) => {
@@ -196,7 +197,16 @@ async function createHarness(options: HarnessOptions = {}) {
     await rm(directory, { recursive: true, force: true });
   });
 
-  return { comfy, coordinator, events, jobCoordinator, outputDirectory, store };
+  return {
+    comfy,
+    coordinator,
+    directory,
+    events,
+    jobCoordinator,
+    mediaRegistry,
+    outputDirectory,
+    store,
+  };
 }
 
 function request(
@@ -477,12 +487,147 @@ describe('ImageBatchCoordinator', () => {
       seeds: [42],
       completed: 0,
       current: 1,
+      failedWorkId: 'work-1',
       error: 'Another generation is already running',
     });
     expect(harness.coordinator.state).toMatchObject({
       status: 'failed',
+      failedWorkId: 'work-1',
       error: 'Another generation is already running',
     });
+  });
+
+  test('records exactly one failed second work when activeCount changes during reference authorization', async () => {
+    const authorizationStarted = deferred();
+    const authorizationGate = deferred();
+    let authorizationCount = 0;
+    let harness!: Awaited<ReturnType<typeof createHarness>>;
+    const isSelectedImage = vi.fn(async (path: string) => {
+      authorizationCount += 1;
+      if (authorizationCount === 2) {
+        authorizationStarted.resolve();
+        await authorizationGate.promise;
+      }
+      return harness.mediaRegistry.isSelectedImage(path);
+    });
+    harness = await createHarness({
+      gateCount: 1,
+      mediaRegistry: { isSelectedImage },
+    });
+    const referencePath = join(harness.directory, 'reference.png');
+    await writeFile(referencePath, 'reference-image-bytes');
+    await harness.mediaRegistry.authorizeSelectedImage(referencePath);
+    vi.spyOn(harness.comfy, 'uploadFile').mockResolvedValue('reference.png');
+
+    const started = await harness.coordinator.start(request({
+      batchCount: 2,
+      referenceImagePaths: [referencePath],
+    }));
+    await vi.waitFor(() => expect(harness.comfy.submissions).toHaveLength(1));
+    harness.comfy.gates[0].resolve();
+    await authorizationStarted.promise;
+    const activeCount = vi.spyOn(
+      harness.jobCoordinator,
+      'activeCount',
+      'get',
+    ).mockReturnValue(1);
+    authorizationGate.resolve();
+
+    await expect(started.completion).resolves.toEqual({
+      seeds: [42, 43],
+      completed: 1,
+      current: 2,
+      failedWorkId: 'work-3',
+      error: 'Another generation is already running',
+    });
+    activeCount.mockRestore();
+
+    const works = batchWorks(harness.store, started.batchId);
+    expect(works).toHaveLength(2);
+    expect(works.map((work) => work.status)).toEqual(['done', 'failed']);
+    expect(works[1]).toMatchObject({
+      id: 'work-3',
+      error: 'Another generation is already running',
+      outputPath: null,
+      metadata: {
+        batchId: started.batchId,
+        batchIndex: 2,
+        batchTotal: 2,
+        request: {
+          seed: 43,
+          batchCount: 1,
+          seedMode: 'increment',
+          referenceImagePaths: [referencePath],
+        },
+      },
+    });
+    expect(harness.coordinator.state).toMatchObject({
+      status: 'failed',
+      failedWorkId: 'work-3',
+      error: 'Another generation is already running',
+    });
+    expect(harness.comfy.submissions).toHaveLength(1);
+  });
+
+  test('links the existing failed second work when enqueue loses the activeCount race', async () => {
+    const harness = await createHarness({ gateCount: 1 });
+    const enqueue = harness.jobCoordinator.enqueue.bind(harness.jobCoordinator);
+    vi.spyOn(harness.jobCoordinator, 'enqueue').mockImplementation((job) => {
+      if (job.id === 'work-2') {
+        throw new Error('Another generation is already running');
+      }
+      return enqueue(job);
+    });
+
+    const started = await harness.coordinator.start(request({ batchCount: 2 }));
+    await vi.waitFor(() => expect(harness.comfy.submissions).toHaveLength(1));
+    harness.comfy.gates[0].resolve();
+
+    await expect(started.completion).resolves.toEqual({
+      seeds: [42, 43],
+      completed: 1,
+      current: 2,
+      failedWorkId: 'work-2',
+      error: 'Another generation is already running',
+    });
+    const works = batchWorks(harness.store, started.batchId);
+    expect(works).toHaveLength(2);
+    expect(works.map((work) => work.id)).toEqual(['work-1', 'work-2']);
+    expect(works.map((work) => work.status)).toEqual(['done', 'failed']);
+    expect(works[1]).toMatchObject({
+      error: 'Another generation is already running',
+      metadata: {
+        batchId: started.batchId,
+        batchIndex: 2,
+        batchTotal: 2,
+        request: { seed: 43, batchCount: 1, seedMode: 'increment' },
+      },
+    });
+    expect(harness.coordinator.state).toMatchObject({
+      status: 'failed',
+      failedWorkId: 'work-2',
+      error: 'Another generation is already running',
+    });
+    expect(harness.comfy.submissions).toHaveLength(1);
+  });
+
+  test('does not create a work for a first-item activeCount conflict before addWork', async () => {
+    const harness = await createHarness({
+      startImage: vi.fn(async () => {
+        throw new Error('Another generation is already running');
+      }),
+    });
+
+    await expect(harness.coordinator.start(request())).rejects.toThrow(
+      'Another generation is already running',
+    );
+
+    expect(harness.store.listWorks()).toEqual([]);
+    expect(harness.coordinator.state).toMatchObject({
+      status: 'failed',
+      error: 'Another generation is already running',
+    });
+    expect(harness.coordinator.state?.failedWorkId).toBeUndefined();
   });
 
   test('records a failed work when the second item rejects before addWork and enqueue', async () => {

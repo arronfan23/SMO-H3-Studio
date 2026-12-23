@@ -61,6 +61,7 @@ export interface GenerationExecutionOptions {
     seedMode: 'increment' | 'random';
   };
   onSettled?: (error?: unknown) => void;
+  onWorkCreated?: (workId: string) => void;
 }
 
 export type GenerationHandler = (

@@ -218,6 +218,7 @@ export class ImageBatchCoordinator {
           settle = resolve;
         });
         let started: GenerationStartResult;
+        let createdWorkId: string | undefined;
         const itemInput: ImageGenerationRequest = {
           ...input,
           seed: plannedSeeds[index - 1],
@@ -240,24 +241,38 @@ export class ImageBatchCoordinator {
               settle(error);
             }
           },
+          onWorkCreated: (workId) => {
+            createdWorkId = workId;
+            executionOptions.onWorkCreated?.(workId);
+          },
         };
         try {
           started = await this.startImage(itemInput, itemOptions);
         } catch (error) {
           record.state.error = errorMessage(error);
-          if (!isActiveGenerationConflict(error) && this.recordStartFailure) {
+          let failedWorkId = createdWorkId;
+          if (
+            failedWorkId === undefined &&
+            this.recordStartFailure &&
+            (record.firstWorkStarted || !isActiveGenerationConflict(error))
+          ) {
             try {
               const failed = await this.recordStartFailure(
                 itemInput,
                 itemOptions,
                 error,
               );
-              record.currentWorkId = failed.id;
-              record.workIds.push(failed.id);
-              record.state.failedWorkId = failed.id;
+              failedWorkId = failed.id;
             } catch (recordingError) {
               this.reportStartError(recordingError);
             }
+          }
+          if (failedWorkId !== undefined) {
+            record.currentWorkId = failedWorkId;
+            if (!record.workIds.includes(failedWorkId)) {
+              record.workIds.push(failedWorkId);
+            }
+            record.state.failedWorkId = failedWorkId;
           }
           if (record.firstWorkStarted) this.reportStartError(error);
           record.state.status = record.cancelRequested ? 'cancelled' : 'failed';
