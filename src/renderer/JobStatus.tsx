@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import type { ImageBatchState, Work, WorkStatus } from '../shared/types';
 import { errorMessage, readWorkExecution, readWorkProgress, WORK_STATUS_TEXT } from './ui';
+import { selectCurrentWork } from './work-selection';
 import { WorkProgressBar } from './WorkProgressBar';
 
 const POLL_INTERVAL_MS = 400;
@@ -51,8 +52,8 @@ export function JobStatus({
         if (!mounted) {
           return;
         }
-        work = works.find((candidate) => candidate.id === jobId) ?? null;
-        const batchId = work?.metadata?.batchId;
+        const initialWork = works.find((candidate) => candidate.id === jobId) ?? null;
+        const batchId = initialWork?.metadata?.batchId;
         const jobState = typeof batchId === 'string'
           ? await window.smo.jobs.getState()
           : null;
@@ -62,6 +63,12 @@ export function JobStatus({
         const batch = jobState?.batch !== undefined && jobState.batch.batchId === batchId
           ? jobState.batch
           : null;
+        work = selectCurrentWork({
+          jobId,
+          works,
+          activeId: jobState?.activeId,
+          batch,
+        });
         setSnapshot({ jobId, work, batch, refreshError: null });
         if (
           mounted && (
@@ -100,6 +107,7 @@ export function JobStatus({
   const current = snapshot?.jobId === jobId ? snapshot : null;
   const status = current?.work?.status ?? 'pending';
   const batch = current?.batch ?? null;
+  const displayWorkId = current?.work?.id ?? jobId;
 
   const cancel = async (): Promise<void> => {
     setCanceling(true);
@@ -118,7 +126,7 @@ export function JobStatus({
       <div className="job-summary">
         <div>
           <span className="field-caption">任务 ID</span>
-          <code>{jobId}</code>
+          <code>{displayWorkId}</code>
         </div>
         <StatusBadge status={status} />
       </div>
@@ -127,7 +135,7 @@ export function JobStatus({
         progress={readWorkProgress(current?.work)}
         execution={readWorkExecution(current?.work)}
         createdAt={current?.work?.createdAt}
-        label={`生成进度 ${jobId}`}
+        label={`生成进度 ${displayWorkId}`}
       />
       {batch && (
         <div

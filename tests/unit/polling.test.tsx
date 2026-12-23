@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { JobStatus } from '../../src/renderer/JobStatus';
@@ -34,6 +34,24 @@ function makeWork(status: WorkStatus, metadata: Work['metadata'] = null): Work {
     promptId: null,
     metadata,
     error: status === 'failed' ? '任务失败详情' : null,
+  };
+}
+
+function makeBatchWork(
+  id: string,
+  index: number,
+  status: WorkStatus,
+  overrides: Partial<Work> = {},
+): Work {
+  return {
+    ...makeWork(status, {
+      batchId: 'batch-1',
+      batchIndex: index,
+      batchTotal: 3,
+    }),
+    id,
+    mode: 'image',
+    ...overrides,
   };
 }
 
@@ -80,6 +98,70 @@ function exposeWorks(
 }
 
 describe('JobStatus polling lifecycle', () => {
+  test('shows the second work progress while the first work is already done', async () => {
+    const { list, requests } = controlledWorks();
+    const getState = vi.fn().mockResolvedValue({
+      activeId: 'job-2',
+      batch: {
+        batchId: 'batch-1', current: 2, total: 3, completed: 1, status: 'running',
+      },
+    });
+    exposeWorks(list, getState);
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    window.smo.jobs.cancel = cancel;
+    const view = render(<JobStatus jobId="job-1" allowCancel />);
+
+    requests[0].resolve([
+      makeBatchWork('job-1', 1, 'done', {
+        metadata: {
+          batchId: 'batch-1', batchIndex: 1, batchTotal: 3,
+          progress: { value: 20, max: 20 },
+        },
+      }),
+      makeBatchWork('job-2', 2, 'running', {
+        metadata: {
+          batchId: 'batch-1', batchIndex: 2, batchTotal: 3,
+          progress: { value: 3, max: 12 },
+        },
+      }),
+    ]);
+    await flushPromises();
+
+    const progress = screen.getByRole('progressbar', { name: '生成进度 job-2' });
+    expect(progress).toHaveAttribute('aria-valuenow', '25');
+    expect(screen.getByText('25%')).toBeInTheDocument();
+    expect(vi.getTimerCount()).toBe(1);
+
+    fireEvent.click(screen.getByRole('button', { name: '取消当前任务' }));
+    await flushPromises();
+    expect(cancel).toHaveBeenCalledWith('job-1');
+    view.unmount();
+  });
+
+  test('shows the failed second work error instead of the completed first work', async () => {
+    const { list, requests } = controlledWorks();
+    exposeWorks(list, vi.fn().mockResolvedValue({
+      activeId: null,
+      batch: {
+        batchId: 'batch-1', current: 2, total: 3, completed: 1, status: 'failed',
+        failedWorkId: 'job-2', error: '第二张启动失败',
+      },
+    }));
+    const view = render(<JobStatus jobId="job-1" />);
+
+    requests[0].resolve([
+      makeBatchWork('job-1', 1, 'done'),
+      makeBatchWork('job-2', 2, 'failed', { error: '第二张启动失败' }),
+    ]);
+    await flushPromises();
+
+    expect(screen.getByRole('alert')).toHaveTextContent('第二张启动失败');
+    expect(screen.getByRole('progressbar', { name: '生成进度 job-2' }))
+      .toBeInTheDocument();
+    expect(vi.getTimerCount()).toBe(0);
+    view.unmount();
+  });
+
   test('continues polling a done first work until its image batch reaches the final item', async () => {
     const { list, requests } = controlledWorks();
     const states: JobState[] = [

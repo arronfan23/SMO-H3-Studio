@@ -2,8 +2,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import '@testing-library/jest-dom/vitest';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { GenerationResultPreview } from '../../src/renderer/GenerationResultPreview';
-import type { SmoApi } from '../../src/shared/ipc';
-import type { Work } from '../../src/shared/types';
+import type { JobState, SmoApi } from '../../src/shared/ipc';
+import type { Work, WorkStatus } from '../../src/shared/types';
 
 function completedWork(mode: Work['mode'], outputPath: string): Work {
   return {
@@ -18,6 +18,23 @@ function completedWork(mode: Work['mode'], outputPath: string): Work {
     promptId: 'prompt-1',
     metadata: null,
     error: null,
+  };
+}
+
+function batchWork(
+  id: string,
+  index: number,
+  status: WorkStatus,
+  outputPath: string | null,
+  total = 3,
+): Work {
+  return {
+    ...completedWork('image', outputPath ?? ''),
+    id,
+    status,
+    outputPath,
+    completedAt: status === 'done' ? `2026-11-15T01:0${index}:00.000Z` : null,
+    metadata: { batchId: 'batch-1', batchIndex: index, batchTotal: total },
   };
 }
 
@@ -39,6 +56,68 @@ afterEach(() => {
 });
 
 describe('GenerationResultPreview', () => {
+  test('previews the last completed image after a three-work batch finishes', async () => {
+    const works = [
+      batchWork('job-1', 1, 'done', 'G:\\output\\first.png'),
+      batchWork('job-2', 2, 'done', 'G:\\output\\second.png'),
+      batchWork('job-3', 3, 'done', 'G:\\output\\last.png'),
+    ];
+    const api = mockApi(works[0]);
+    api.works.list.mockResolvedValue(works);
+    window.smo.jobs = {
+      getState: vi.fn(async (): Promise<JobState> => ({
+        activeId: null,
+        batch: {
+          batchId: 'batch-1', current: 3, total: 3, completed: 3, status: 'done',
+        },
+      })),
+    } as unknown as SmoApi['jobs'];
+
+    render(<GenerationResultPreview jobId="job-1" onOpenWorks={vi.fn()} />);
+
+    const image = await screen.findByLabelText('生成图像结果');
+    await waitFor(() => expect(image).toHaveAttribute(
+      'src',
+      `smo-media://media/${encodeURIComponent('G:\\output\\last.png')}`,
+    ));
+    expect(api.files.mediaUrl).toHaveBeenCalledWith('G:\\output\\last.png');
+  });
+
+  test('keeps polling after the first image is done and previews the current image', async () => {
+    const first = batchWork('job-1', 1, 'done', 'G:\\output\\first.png', 2);
+    const runningSecond = batchWork('job-2', 2, 'running', null, 2);
+    const doneSecond = batchWork('job-2', 2, 'done', 'G:\\output\\second.png', 2);
+    const api = mockApi(first);
+    api.works.list
+      .mockResolvedValueOnce([first, runningSecond])
+      .mockResolvedValue([first, doneSecond]);
+    window.smo.jobs = {
+      getState: vi.fn()
+        .mockResolvedValueOnce({
+          activeId: 'job-2',
+          batch: {
+            batchId: 'batch-1', current: 2, total: 2, completed: 1, status: 'running',
+          },
+        })
+        .mockResolvedValue({
+          activeId: null,
+          batch: {
+            batchId: 'batch-1', current: 2, total: 2, completed: 2, status: 'done',
+          },
+        }),
+    } as unknown as SmoApi['jobs'];
+
+    render(<GenerationResultPreview jobId="job-1" onOpenWorks={vi.fn()} />);
+
+    const image = await screen.findByLabelText('生成图像结果', {}, { timeout: 2_000 });
+    await waitFor(() => expect(image).toHaveAttribute(
+      'src',
+      `smo-media://media/${encodeURIComponent('G:\\output\\second.png')}`,
+    ));
+    expect(api.works.list).toHaveBeenCalledTimes(2);
+    expect(api.files.mediaUrl).toHaveBeenCalledWith('G:\\output\\second.png');
+  });
+
   test.each([
     ['speech', 'G:\\output\\voice.wav', '生成语音结果', 'audio', 'generation-result-audio'],
     ['image', 'G:\\output\\image.png', '生成图像结果', 'img', 'generation-result-image'],
