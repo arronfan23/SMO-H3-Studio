@@ -26,6 +26,7 @@ import { FileService, type FileDialog } from './files';
 import { createGenerationHandler, createRetryHandler } from './generation';
 import {
   createImageGenerationHandler,
+  createImageGenerationStartFailureRecorder,
   type ImageGenerationHandler,
 } from './image-generation';
 import { ImageBatchCoordinator } from './image-batch';
@@ -875,22 +876,26 @@ export async function createAppServices(
       }
       return state;
     };
+    const imageGenerationOptions = {
+      store,
+      comfy,
+      mediaComponents,
+      imageModels,
+      mediaRegistry,
+      jobCoordinator,
+      workflowsDirectory: defaultWorkflowsDirectory(),
+      outputDirectory,
+      uploadsDirectory: join(dataDirectory, 'uploads'),
+      ensureReady: () => activeComfyProcess!.ensureReady(),
+    };
     const startImageGeneration = options.imageGenerationHandler ??
-      createImageGenerationHandler({
-        store,
-        comfy,
-        mediaComponents,
-        imageModels,
-        mediaRegistry,
-        jobCoordinator,
-        workflowsDirectory: defaultWorkflowsDirectory(),
-        outputDirectory,
-        uploadsDirectory: join(dataDirectory, 'uploads'),
-        ensureReady: () => activeComfyProcess!.ensureReady(),
-      });
+      createImageGenerationHandler(imageGenerationOptions);
     imageBatches = new ImageBatchCoordinator({
       startImage: startImageGeneration,
       jobCoordinator,
+      recordStartFailure: createImageGenerationStartFailureRecorder(
+        imageGenerationOptions,
+      ),
     });
     speechRuntime = new SpeechRuntime({
       modelDirectory: speechModelDirectory,

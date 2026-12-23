@@ -1737,6 +1737,62 @@ describe('image retry and single-job coordination', () => {
 });
 
 describe('image AppServices assembly', () => {
+  test('records an injected image start rejection through the real batch services', async () => {
+    const dataDirectory = await mkdtemp(join(tmpdir(), 'smo-image-start-failure-'));
+    const startImage = vi.fn(async () => {
+      throw new Error('injected pre-enqueue start failure');
+    });
+    const services = await createAppServices({
+      dataDirectory,
+      imageGenerationHandler: startImage,
+    });
+    cleanups.push(async () => {
+      await services.close();
+      await rm(dataDirectory, { recursive: true, force: true });
+    });
+
+    await expect(services.startGeneration({
+      mode: 'image',
+      modelId: 'krea2-turbo',
+      prompt: '记录应用服务启动失败',
+      width: 1024,
+      height: 1024,
+      seed: 42,
+      steps: 8,
+      batchCount: 2,
+      seedMode: 'increment',
+    })).rejects.toThrow('injected pre-enqueue start failure');
+
+    await expect(services.imageBatches.completion).resolves.toMatchObject({
+      seeds: [42],
+      completed: 0,
+      current: 1,
+      error: 'injected pre-enqueue start failure',
+    });
+    const works = services.store.listWorks();
+    expect(works).toHaveLength(1);
+    expect(works[0]).toMatchObject({
+      id: services.imageBatches.state?.failedWorkId,
+      status: 'failed',
+      error: 'injected pre-enqueue start failure',
+      metadata: {
+        modelId: 'krea2-turbo',
+        workflowVersion: 'krea2-turbo.json',
+        batchId: services.imageBatches.state?.batchId,
+        batchIndex: 1,
+        batchTotal: 2,
+        batchBaseSeed: 42,
+        batchSeedMode: 'increment',
+        request: {
+          modelId: 'krea2-turbo',
+          seed: 42,
+          batchCount: 1,
+          seedMode: 'increment',
+        },
+      },
+    });
+  });
+
   test('retries one batch item with its stored seed without starting a new batch', async () => {
     const dataDirectory = await mkdtemp(join(tmpdir(), 'smo-image-batch-retry-'));
     const startImage = vi.fn(async () => ({ id: 'single-retry-work' }));

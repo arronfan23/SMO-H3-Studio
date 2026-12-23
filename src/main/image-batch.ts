@@ -3,6 +3,7 @@ import type { GenerationExecutionOptions } from './generation';
 import {
   validateImageGenerationRequest,
   type ImageGenerationHandler,
+  type ImageGenerationStartFailureRecorder,
 } from './image-generation';
 import type { JobCoordinator } from './jobs';
 import type {
@@ -16,6 +17,7 @@ export interface ImageBatchResult {
   completed: number;
   current: number;
   failedWorkId?: string;
+  error?: string;
 }
 
 export interface ImageBatchStartResult extends GenerationStartResult {
@@ -33,6 +35,7 @@ export interface ImageBatchCoordinatorOptions {
   idGenerator?: () => string;
   randomSeed?: () => number;
   errorReporter?: (error: unknown) => void;
+  recordStartFailure?: ImageGenerationStartFailureRecorder;
 }
 
 interface Deferred<T> {
@@ -72,12 +75,24 @@ function defaultErrorReporter(error: unknown): void {
   console.error('[SMO.H3 Studio] Image batch could not start its next item', error);
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isActiveGenerationConflict(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    /another generation is already running/i.test(error.message)
+  );
+}
+
 export class ImageBatchCoordinator {
   private readonly startImage: ImageGenerationHandler;
   private readonly jobCoordinator: ImageBatchCoordinatorOptions['jobCoordinator'];
   private readonly createId: () => string;
   private readonly randomSeed: () => number;
   private readonly reportError: (error: unknown) => void;
+  private readonly recordStartFailure?: ImageGenerationStartFailureRecorder;
   private record: BatchRecord | null = null;
   private closed = false;
 
@@ -87,6 +102,7 @@ export class ImageBatchCoordinator {
     this.createId = options.idGenerator ?? randomUUID;
     this.randomSeed = options.randomSeed ?? defaultRandomSeed;
     this.reportError = options.errorReporter ?? defaultErrorReporter;
+    this.recordStartFailure = options.recordStartFailure;
   }
 
   get isActive(): boolean {
@@ -196,39 +212,54 @@ export class ImageBatchCoordinator {
           throw new Error('Another generation is already running');
         }
         record.state.current = index;
+        record.seeds.push(plannedSeeds[index - 1]);
         let settle!: (error?: unknown) => void;
         const settled = new Promise<unknown>((resolve) => {
           settle = resolve;
         });
         let started: GenerationStartResult;
+        const itemInput: ImageGenerationRequest = {
+          ...input,
+          seed: plannedSeeds[index - 1],
+          batchCount: 1,
+          seedMode: 'increment',
+        };
+        const itemOptions: GenerationExecutionOptions = {
+          ...executionOptions,
+          imageBatch: {
+            id: record.id,
+            index,
+            total: record.state.total,
+            baseSeed: input.seed,
+            seedMode: input.seedMode ?? 'increment',
+          },
+          onSettled: (error?: unknown) => {
+            try {
+              executionOptions.onSettled?.(error);
+            } finally {
+              settle(error);
+            }
+          },
+        };
         try {
-          started = await this.startImage(
-            {
-              ...input,
-              seed: plannedSeeds[index - 1],
-              batchCount: 1,
-              seedMode: 'increment',
-            },
-            {
-              ...executionOptions,
-              imageBatch: {
-                id: record.id,
-                index,
-                total: record.state.total,
-                baseSeed: input.seed,
-                seedMode: input.seedMode ?? 'increment',
-              },
-              onSettled: (error?: unknown) => {
-                try {
-                  executionOptions.onSettled?.(error);
-                } finally {
-                  settle(error);
-                }
-              },
-            },
-          );
+          started = await this.startImage(itemInput, itemOptions);
         } catch (error) {
-          if (record.firstWorkStarted) this.reportError(error);
+          record.state.error = errorMessage(error);
+          if (!isActiveGenerationConflict(error) && this.recordStartFailure) {
+            try {
+              const failed = await this.recordStartFailure(
+                itemInput,
+                itemOptions,
+                error,
+              );
+              record.currentWorkId = failed.id;
+              record.workIds.push(failed.id);
+              record.state.failedWorkId = failed.id;
+            } catch (recordingError) {
+              this.reportStartError(recordingError);
+            }
+          }
+          if (record.firstWorkStarted) this.reportStartError(error);
           record.state.status = record.cancelRequested ? 'cancelled' : 'failed';
           throw error;
         }
@@ -236,7 +267,6 @@ export class ImageBatchCoordinator {
         record.firstWorkStarted = true;
         record.currentWorkId = started.id;
         record.workIds.push(started.id);
-        record.seeds.push(plannedSeeds[index - 1]);
         if (index === 1) firstWork.resolve(started.id);
         if (record.cancelRequested) {
           await this.jobCoordinator.cancel(started.id);
@@ -248,6 +278,7 @@ export class ImageBatchCoordinator {
           } else {
             record.state.status = 'failed';
             record.state.failedWorkId = started.id;
+            record.state.error = errorMessage(error);
           }
           break;
         }
@@ -263,6 +294,10 @@ export class ImageBatchCoordinator {
           : 'failed';
       }
     } catch (error) {
+      if (record.state.status === 'running') {
+        record.state.status = record.cancelRequested ? 'cancelled' : 'failed';
+        if (!record.cancelRequested) record.state.error = errorMessage(error);
+      }
       if (!record.firstWorkStarted) firstWork.reject(error);
     } finally {
       record.active = false;
@@ -273,8 +308,19 @@ export class ImageBatchCoordinator {
         ...(record.state.failedWorkId === undefined
           ? {}
           : { failedWorkId: record.state.failedWorkId }),
+        ...(record.state.error === undefined
+          ? {}
+          : { error: record.state.error }),
       };
       record.resolveCompletion(result);
+    }
+  }
+
+  private reportStartError(error: unknown): void {
+    try {
+      this.reportError(error);
+    } catch {
+      // Reporting must not replace the original start failure or block settlement.
     }
   }
 }

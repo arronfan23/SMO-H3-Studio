@@ -14,7 +14,11 @@ import {
   ImageBatchCoordinator,
   type ImageBatchCoordinatorOptions,
 } from '../../src/main/image-batch';
-import { createImageGenerationHandler } from '../../src/main/image-generation';
+import {
+  createImageGenerationHandler,
+  createImageGenerationStartFailureRecorder,
+  type ImageGenerationHandlerOptions,
+} from '../../src/main/image-generation';
 import type { ImageWorkflowGraph } from '../../src/main/image-workflow';
 import { JobCoordinator, type JobEvent } from '../../src/main/jobs';
 import { MediaRegistry } from '../../src/main/media';
@@ -106,6 +110,8 @@ interface HarnessOptions {
   randomSeed?: () => number;
   onEvent?: (event: JobEvent) => void;
   startImage?: ImageBatchCoordinatorOptions['startImage'];
+  notReadyOnCheck?: number;
+  errorReporter?: (error: unknown) => void;
 }
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -124,6 +130,7 @@ async function createHarness(options: HarnessOptions = {}) {
   });
   let workSequence = 0;
   let batchSequence = 0;
+  let readyCheck = 0;
   const events: JobEvent[] = [];
   const jobCoordinator = new JobCoordinator({
     onEvent: (event) => {
@@ -141,22 +148,25 @@ async function createHarness(options: HarnessOptions = {}) {
       options.onEvent?.(event);
     },
   });
-  const realStartImage = createImageGenerationHandler({
+  const imageGenerationOptions = {
     store,
     comfy,
     mediaRegistry,
     imageModels: {
       list: () => loadImageModelRegistry(),
-      getState: (modelId) => ({
-        id: 'image',
-        modelId,
-        status: 'ready',
-        downloadedBytes: 100,
-        totalBytes: 100,
-        currentFile: null,
-        error: null,
-        active: false,
-      }),
+      getState: (modelId) => {
+        readyCheck += 1;
+        return {
+          id: 'image',
+          modelId,
+          status: options.notReadyOnCheck === readyCheck ? 'missing' : 'ready',
+          downloadedBytes: 100,
+          totalBytes: 100,
+          currentFile: null,
+          error: null,
+          active: false,
+        };
+      },
     },
     jobCoordinator,
     workflowsDirectory,
@@ -164,15 +174,19 @@ async function createHarness(options: HarnessOptions = {}) {
     uploadsDirectory: join(directory, 'uploads'),
     ensureReady: async () => undefined,
     idGenerator: () => `work-${++workSequence}`,
-  });
+  } satisfies ImageGenerationHandlerOptions;
+  const realStartImage = createImageGenerationHandler(imageGenerationOptions);
   const coordinator = new ImageBatchCoordinator({
     startImage: options.startImage ?? realStartImage,
     jobCoordinator,
+    recordStartFailure: createImageGenerationStartFailureRecorder(
+      imageGenerationOptions,
+    ),
     idGenerator: () => `batch-${++batchSequence}`,
     ...(options.randomSeed === undefined
       ? {}
       : { randomSeed: options.randomSeed }),
-    errorReporter: () => undefined,
+    errorReporter: options.errorReporter ?? (() => undefined),
   });
 
   cleanups.push(async () => {
@@ -425,6 +439,7 @@ describe('ImageBatchCoordinator', () => {
       completed: 1,
       current: 2,
       failedWorkId: 'work-2',
+      error: 'Injected image failure 2',
     });
     const works = batchWorks(harness.store, started.batchId);
     expect(works.map((work) => work.status)).toEqual(['done', 'failed']);
@@ -438,6 +453,136 @@ describe('ImageBatchCoordinator', () => {
       failedWorkId: 'work-2',
       completed: 1,
       current: 2,
+      error: 'Injected image failure 2',
+    });
+  });
+
+  test('does not duplicate a failed work when enqueue loses the activeCount race', async () => {
+    const harness = await createHarness();
+    vi.spyOn(harness.jobCoordinator, 'enqueue').mockImplementation(() => {
+      throw new Error('Another generation is already running');
+    });
+
+    await expect(harness.coordinator.start(request())).rejects.toThrow(
+      'Another generation is already running',
+    );
+
+    expect(harness.store.listWorks()).toHaveLength(1);
+    expect(harness.store.getWork('work-1')).toMatchObject({
+      status: 'failed',
+      error: 'Another generation is already running',
+      metadata: { batchId: 'batch-1', batchIndex: 1 },
+    });
+    await expect(harness.coordinator.completion).resolves.toEqual({
+      seeds: [42],
+      completed: 0,
+      current: 1,
+      error: 'Another generation is already running',
+    });
+    expect(harness.coordinator.state).toMatchObject({
+      status: 'failed',
+      error: 'Another generation is already running',
+    });
+  });
+
+  test('records a failed work when the second item rejects before addWork and enqueue', async () => {
+    const harness = await createHarness({ notReadyOnCheck: 3 });
+
+    const started = await harness.coordinator.start(request({
+      modelId: 'krea2-turbo',
+    }));
+
+    await expect(started.completion).resolves.toEqual({
+      seeds: [42, 43],
+      completed: 1,
+      current: 2,
+      failedWorkId: 'work-2',
+      error: 'Image model krea2-turbo must be installed and ready',
+    });
+    const works = batchWorks(harness.store, started.batchId);
+    expect(works).toHaveLength(2);
+    expect(works.map((work) => work.status)).toEqual(['done', 'failed']);
+    expect(works[1]).toMatchObject({
+      id: 'work-2',
+      error: 'Image model krea2-turbo must be installed and ready',
+      outputPath: null,
+      metadata: {
+        modelId: 'krea2-turbo',
+        workflowVersion: 'krea2-turbo.json',
+        batchId: started.batchId,
+        batchIndex: 2,
+        batchTotal: 3,
+        batchBaseSeed: 42,
+        batchSeedMode: 'increment',
+        request: {
+          modelId: 'krea2-turbo',
+          seed: 43,
+          batchCount: 1,
+          seedMode: 'increment',
+        },
+      },
+    });
+    expect(harness.coordinator.state).toMatchObject({
+      status: 'failed',
+      current: 2,
+      completed: 1,
+      failedWorkId: 'work-2',
+      error: 'Image model krea2-turbo must be installed and ready',
+    });
+    expect(harness.comfy.submissions).toHaveLength(1);
+  });
+
+  test('rejects a first-item start failure after retaining its failed work and result', async () => {
+    const harness = await createHarness({ notReadyOnCheck: 1 });
+
+    await expect(harness.coordinator.start(request())).rejects.toThrow(
+      'Image model qwen-image-2.1 must be installed and ready',
+    );
+
+    await expect(harness.coordinator.completion).resolves.toEqual({
+      seeds: [42],
+      completed: 0,
+      current: 1,
+      failedWorkId: 'work-1',
+      error: 'Image model qwen-image-2.1 must be installed and ready',
+    });
+    expect(harness.store.getWork('work-1')).toMatchObject({
+      status: 'failed',
+      error: 'Image model qwen-image-2.1 must be installed and ready',
+      metadata: {
+        batchId: 'batch-1',
+        batchIndex: 1,
+        batchTotal: 3,
+        request: { seed: 42, batchCount: 1, seedMode: 'increment' },
+      },
+    });
+    expect(harness.coordinator.state).toMatchObject({
+      status: 'failed',
+      failedWorkId: 'work-1',
+      error: 'Image model qwen-image-2.1 must be installed and ready',
+    });
+    expect(harness.comfy.submissions).toEqual([]);
+  });
+
+  test('settles with the original start error when the error reporter also throws', async () => {
+    const harness = await createHarness({
+      notReadyOnCheck: 3,
+      errorReporter: () => {
+        throw new Error('injected reporter failure');
+      },
+    });
+
+    const started = await harness.coordinator.start(request());
+
+    await expect(started.completion).resolves.toMatchObject({
+      completed: 1,
+      current: 2,
+      failedWorkId: 'work-2',
+      error: 'Image model qwen-image-2.1 must be installed and ready',
+    });
+    expect(harness.coordinator.state).toMatchObject({
+      status: 'failed',
+      error: 'Image model qwen-image-2.1 must be installed and ready',
     });
   });
 

@@ -68,6 +68,12 @@ export type ImageGenerationHandler = (
   options?: GenerationExecutionOptions,
 ) => GenerationStartResult | Promise<GenerationStartResult>;
 
+export type ImageGenerationStartFailureRecorder = (
+  request: ImageGenerationRequest,
+  options: GenerationExecutionOptions,
+  error: unknown,
+) => GenerationStartResult | Promise<GenerationStartResult>;
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -341,6 +347,135 @@ function reportProgressError(error: unknown): void {
   console.warn('[SMO.H3 Studio] Failed to persist image generation progress', error);
 }
 
+interface ImageGenerationWorkPlan {
+  request: ImageGenerationRequest;
+  modelId: ImageModelId;
+  workflowFilename: string;
+  workflowVersion: string;
+}
+
+function resolveImageGenerationWorkPlan(
+  input: ImageGenerationRequest,
+  executionOptions: GenerationExecutionOptions,
+  imageModels: ImageGenerationHandlerOptions['imageModels'],
+  mediaComponents: ImageGenerationHandlerOptions['mediaComponents'],
+): ImageGenerationWorkPlan {
+  validateImageGenerationRequest(input);
+  const request = sanitizeRequest(input);
+  const modelId = request.modelId!;
+  if (
+    modelId !== DEFAULT_IMAGE_MODEL_ID &&
+    (request.referenceImagePaths?.length ?? 0) > 0
+  ) {
+    throw new Error(
+      `Reference images are not supported for text-to-image model ${modelId}`,
+    );
+  }
+  const definition = imageModels?.list().find((model) => model.id === modelId);
+  let workflowFilename: string;
+  if (definition) {
+    workflowFilename = definition.workflowFile;
+  } else if (
+    !imageModels &&
+    modelId === DEFAULT_IMAGE_MODEL_ID &&
+    mediaComponents
+  ) {
+    workflowFilename = IMAGE_WORKFLOW_FILENAMES[modelId];
+  } else {
+    throw new Error(`Image model ${modelId} is not registered`);
+  }
+  return {
+    request,
+    modelId,
+    workflowFilename,
+    workflowVersion: executionOptions.workflowPath ?? workflowFilename,
+  };
+}
+
+function imageWorkMetadata(
+  plan: ImageGenerationWorkPlan,
+  executionOptions: GenerationExecutionOptions,
+  retryOf: string | undefined,
+): WorkMetadata {
+  return {
+    modelId: plan.modelId,
+    request: plan.request,
+    workflowVersion: plan.workflowVersion,
+    ...(executionOptions.imageBatch === undefined
+      ? {}
+      : {
+          batchId: executionOptions.imageBatch.id,
+          batchIndex: executionOptions.imageBatch.index,
+          batchTotal: executionOptions.imageBatch.total,
+          batchBaseSeed: executionOptions.imageBatch.baseSeed,
+          batchSeedMode: executionOptions.imageBatch.seedMode,
+        }),
+    ...(retryOf === undefined ? {} : { retryOf }),
+  };
+}
+
+export interface ImageGenerationStartFailureRecorderOptions {
+  store: Pick<Store, 'addWork' | 'listWorks' | 'updateWork'>;
+  mediaComponents?: Pick<MediaComponentService, 'getState'>;
+  imageModels?: Pick<ImageModelService, 'list' | 'getState'>;
+  idGenerator?: () => string;
+}
+
+export function createImageGenerationStartFailureRecorder(
+  options: ImageGenerationStartFailureRecorderOptions,
+): ImageGenerationStartFailureRecorder {
+  const createId = options.idGenerator ?? randomUUID;
+  return (input, executionOptions, error) => {
+    const plan = resolveImageGenerationWorkPlan(
+      input,
+      executionOptions,
+      options.imageModels,
+      options.mediaComponents,
+    );
+    const metadata = imageWorkMetadata(plan, executionOptions, input.retryOf);
+    const batch = executionOptions.imageBatch;
+    const existing = batch === undefined
+      ? undefined
+      : options.store.listWorks().find((work) =>
+          work.metadata?.batchId === batch.id &&
+          work.metadata?.batchIndex === batch.index
+        );
+    const message = errorMessage(error);
+    if (existing) {
+      options.store.updateWork(existing.id, {
+        status: 'failed',
+        outputPath: null,
+        completedAt: null,
+        error: message,
+        metadata: { ...existing.metadata, ...metadata },
+      });
+      return { id: existing.id };
+    }
+
+    const id = createId();
+    const now = new Date().toISOString();
+    options.store.addWork({
+      id,
+      avatarId: null,
+      mode: 'image',
+      outputPath: null,
+      status: 'failed',
+      completedAt: null,
+      promptId: null,
+      metadata: {
+        ...metadata,
+        execution: {
+          stage: 'local-queued',
+          updatedAt: now,
+          lastProgressAt: now,
+        },
+      },
+      error: message,
+    });
+    return { id };
+  };
+}
+
 export function createImageGenerationHandler(
   options: ImageGenerationHandlerOptions,
 ): ImageGenerationHandler {
@@ -369,28 +504,14 @@ export function createImageGenerationHandler(
     throw new Error(`Image model ${modelId} must be installed and ready`);
   };
 
-  const registeredWorkflowFilename = (modelId: ImageModelId): string => {
-    const definition = imageModels?.list().find((model) => model.id === modelId);
-    if (definition) return definition.workflowFile;
-    if (!imageModels && modelId === DEFAULT_IMAGE_MODEL_ID && mediaComponents) {
-      return IMAGE_WORKFLOW_FILENAMES[modelId];
-    }
-    throw new Error(`Image model ${modelId} is not registered`);
-  };
-
   return async (input, executionOptions = {}) => {
-    validateImageGenerationRequest(input);
-    const request = sanitizeRequest(input);
-    const modelId = request.modelId!;
-    if (
-      modelId !== DEFAULT_IMAGE_MODEL_ID &&
-      (request.referenceImagePaths?.length ?? 0) > 0
-    ) {
-      throw new Error(
-        `Reference images are not supported for text-to-image model ${modelId}`,
-      );
-    }
-    const workflowFilename = registeredWorkflowFilename(modelId);
+    const plan = resolveImageGenerationWorkPlan(
+      input,
+      executionOptions,
+      imageModels,
+      mediaComponents,
+    );
+    const { request, modelId, workflowFilename, workflowVersion } = plan;
     requireReadyModel(modelId);
     if (jobCoordinator.activeCount > 0) {
       throw new Error('Another generation is already running');
@@ -412,11 +533,6 @@ export function createImageGenerationHandler(
       options.workflowsDirectory,
       requestedWorkflowPath,
     );
-    const workflowVersion =
-      executionOptions.workflowPath !== undefined
-        ? executionOptions.workflowPath
-        : workflowFilename;
-
     for (const referencePath of request.referenceImagePaths ?? []) {
       if (!(await mediaRegistry.isSelectedImage(referencePath))) {
         throw new Error(
@@ -451,21 +567,7 @@ export function createImageGenerationHandler(
       throw new Error('Another generation is already running');
     }
 
-    const baseMetadata: WorkMetadata = {
-      modelId,
-      request,
-      workflowVersion,
-      ...(executionOptions.imageBatch === undefined
-        ? {}
-        : {
-            batchId: executionOptions.imageBatch.id,
-            batchIndex: executionOptions.imageBatch.index,
-            batchTotal: executionOptions.imageBatch.total,
-            batchBaseSeed: executionOptions.imageBatch.baseSeed,
-            batchSeedMode: executionOptions.imageBatch.seedMode,
-          }),
-      ...(originalRetryOf === undefined ? {} : { retryOf: originalRetryOf }),
-    };
+    const baseMetadata = imageWorkMetadata(plan, executionOptions, originalRetryOf);
     const withCurrentFavorite = (): WorkMetadata => {
       const favorite = store.getWork(workId)?.metadata?.favorite;
       return {

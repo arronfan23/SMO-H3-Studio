@@ -153,6 +153,7 @@ export interface ImageBatchState {
   completed: number;
   status: ImageBatchStatus;
   failedWorkId?: string;
+  error?: string;
 }
 
 export interface LongAudioSegmentPlanMetadata {
