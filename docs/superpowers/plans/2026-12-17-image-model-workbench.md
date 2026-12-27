@@ -518,21 +518,21 @@ git commit -m "Record real image model acceptance"
 
 ### 真实验收结果（2026-12-27）
 
-**结论：PASS。** 验收时代码 HEAD 为 `884579d341456916e5606421111e1c167e87c619`，真实测试脚本与本记录由后续提交加入。环境为 Windows、RTX 5080 16GB、ComfyUI 0.38.0。两个模型均从注册表中的官方固定 revision 下载，未使用镜像；全部文件的字节数与 SHA256 均独立复核一致。
+**结论：PASS。** 最新复验对应完整代码 HEAD 为 `d27fcf2b66cc04e45c3b7ae7205ba6d1595911e5`，同时写入两份证据的 `codeHead`。环境为 Windows、RTX 5080 16GB、ComfyUI 0.38.0。两个模型均从注册表中的官方固定 revision 下载，未使用镜像；全部文件的字节数与 SHA256 均独立复核一致。
 
 共同参数：512×512、8 步、seed `20261217`、单张批次。两个 history 均确认了实际 UNET、CLIP 文件与类型、采样参数、latent `batch_size=1` 和输出节点；`Work.metadata` 均确认了 `modelId` 与 `workflowVersion`。作品均在真实 Electron 的“我的作品”中成功预览，PNG 像素检查非空白。
 
 | 模型 | 墙钟耗时 | 基线显存 | 峰值显存 | 增量 | 工作流 | 清理 |
 | --- | ---: | ---: | ---: | ---: | --- | --- |
-| Krea 2 Turbo（`588feaf955b08b9ac4723eeb751752ab045dba71`） | 21.055 秒 | 6,759.01 MiB | 14,483.79 MiB | 7,724.78 MiB | `krea2-turbo.json` | 输出与上传已删除 |
-| Anima Turbo v1.2b（`1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101`） | 6.082 秒 | 14,067.56 MiB | 14,067.56 MiB | 0.00 MiB | `anima-turbo.json` | 输出与上传已删除 |
+| Krea 2 Turbo（`588feaf955b08b9ac4723eeb751752ab045dba71`） | 21.072 秒 | 6,759.01 MiB | 14,208.04 MiB | 7,449.03 MiB | `krea2-turbo.json` | 输出与上传已删除 |
+| Anima Turbo v1.2b（`1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101`） | 6.047 秒 | 13,875.04 MiB | 13,879.66 MiB | 4.63 MiB | `anima-turbo.json` | 输出与上传已删除 |
 
-显存使用 250ms 间隔轮询 `system_stats`，Krea 与 Anima 分别获得 82、24 个有效样本，采样错误均为零。增量只表示本次采样窗口相对基线的变化，不代表模型总占用；Anima 运行时已有较高基线。
+显存使用 250ms 间隔轮询 `system_stats`，Krea 与 Anima 分别获得 82、23 个有效样本，采样错误均为零。增量只表示本次采样窗口相对基线的变化，不代表模型总占用；Anima 运行时已有较高基线。
 
 证据文件：
 
-- Krea：`G:\SMO-H3-Verification\real-image-models\krea2-turbo-1798337367252\result.json`，work `ff9fb70b-8f65-41e3-9b3e-eb228446a2df`。
-- Anima：`G:\SMO-H3-Verification\real-image-models\anima-turbo-1798337443717\result.json`，work `2f6f76a7-6cf9-40b1-b926-6c5fa2727b1f`。
+- Krea：`G:\SMO-H3-Verification\real-image-models\krea2-turbo-1798338385085\result.json`，work `940de60f-a136-4de4-bb9b-0868a84b57a8`。
+- Anima：`G:\SMO-H3-Verification\real-image-models\anima-turbo-1798338463395\result.json`，work `f6a63a26-b050-4c92-a46c-c963a81d8730`。
 
 最终两个队列均为空，ComfyUI 健康，既有实例未停止，模型和旧作品未删除。真实生成后的输出与上传清理均已确认。最终完整单元测试为 3467 通过、1 跳过，Studio E2E 32/32，typecheck 通过；未设置 `SMO_REAL_IMAGE_MODELS` 时两个真实用例均 SKIPPED。加强健康前置、显存样本、VAE、history 与失败证据断言后，两个真实用例再次 2/2 PASS。
 
