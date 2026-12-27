@@ -879,6 +879,11 @@ export async function createAppServices(
       }
       return state;
     };
+    const rejectEnvironmentRecovery = (): Promise<EnvironmentState> => {
+      return Promise.reject(
+        new Error('Environment start and retry are disabled during real image acceptance'),
+      );
+    };
     const imageGenerationOptions = {
       store,
       comfy,
@@ -1064,8 +1069,18 @@ export async function createAppServices(
         },
         importExisting: (input) => afterEnvironmentReady(() => setup.importExisting(input)),
         detect: (installRoot?: string) => setup.detect(installRoot),
-        start: (input) => afterEnvironmentReady(() => setup.start(input)),
-        retry: (input) => afterEnvironmentReady(() => setup.retry(input)),
+        start: (input) => {
+          if (process.env.SMO_REAL_IMAGE_MODELS === '1') {
+            return rejectEnvironmentRecovery();
+          }
+          return afterEnvironmentReady(() => setup.start(input));
+        },
+        retry: (input) => {
+          if (process.env.SMO_REAL_IMAGE_MODELS === '1') {
+            return rejectEnvironmentRecovery();
+          }
+          return afterEnvironmentReady(() => setup.retry(input));
+        },
         cancel: () => setup.cancel(),
         validate: () => afterEnvironmentReady(() => setup.validate()),
       },

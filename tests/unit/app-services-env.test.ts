@@ -512,6 +512,48 @@ describe('createAppServices environment integration', () => {
     ).rejects.toThrow(/profile/i);
   });
 
+  test('blocks environment start and retry during real image model acceptance', async () => {
+    const dataDirectory = await useDataDirectory();
+    const previous = process.env.SMO_REAL_IMAGE_MODELS;
+    process.env.SMO_REAL_IMAGE_MODELS = '1';
+    cleanups.push(() => {
+      if (previous === undefined) delete process.env.SMO_REAL_IMAGE_MODELS;
+      else process.env.SMO_REAL_IMAGE_MODELS = previous;
+    });
+    const ready = {
+      config: null,
+      hardware: null,
+      selection: null,
+      installRoot: dataDirectory,
+      stage: 'ready' as const,
+      progress: { downloadedBytes: 0, totalBytes: 0 },
+      error: null,
+      active: false,
+      healthy: true,
+    };
+    const start = vi.spyOn(EnvironmentSetupService.prototype, 'start')
+      .mockResolvedValue(ready);
+    const retry = vi.spyOn(EnvironmentSetupService.prototype, 'retry')
+      .mockResolvedValue(ready);
+    cleanups.push(() => {
+      start.mockRestore();
+      retry.mockRestore();
+    });
+    const services = await createAppServices({ dataDirectory });
+    cleanups.push(() => services.close());
+    const input = {
+      profileId: 'balanced-16gb' as const,
+      installRoot: dataDirectory,
+    };
+
+    await expect(services.environment.start(input))
+      .rejects.toThrow(/real image acceptance|disabled/i);
+    await expect(services.environment.retry(input))
+      .rejects.toThrow(/real image acceptance|disabled/i);
+    expect(start).not.toHaveBeenCalled();
+    expect(retry).not.toHaveBeenCalled();
+  });
+
   test('cancel resolves the current state when no install is active', async () => {
     const dataDirectory = await useDataDirectory();
 
