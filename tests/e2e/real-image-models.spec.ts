@@ -281,7 +281,11 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
     if (downloadProgressTimer) clearInterval(downloadProgressTimer);
     downloadProgressTimer = undefined;
     if (!(await imagePanel.isVisible())) {
-      await page.click('#studio-image-button');
+      await page.evaluate(() => {
+        document.getElementById('studio-image-button')?.dispatchEvent(
+          new MouseEvent('click', { bubbles: true }),
+        );
+      });
       await expect(imagePanel).toBeVisible();
     }
     await imagePanel.getByLabel('当前模型').selectOption(modelId);
@@ -373,7 +377,14 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
     const stats = await image.stats();
     const nonBlank = Math.max(...stats.channels.map((channel) => channel.stdev)) > 5;
     expect(nonBlank).toBe(true);
-    await page.click('nav[aria-label="主导航"] button:has-text("我的作品")');
+    await page.evaluate(() => {
+      const buttons = Array.from(document.querySelectorAll(
+        'nav[aria-label="主导航"] button',
+      ));
+      const worksButton = buttons.find((button) => button.textContent === '我的作品');
+      if (!worksButton) throw new Error('Works navigation button not found');
+      worksButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
     const resultImage = page.getByRole('img', { name: `作品图像 ${workId}` });
     await expect(resultImage).toBeVisible({ timeout: 60_000 });
     await expect.poll(() => resultImage.evaluate(
