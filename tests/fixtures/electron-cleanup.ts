@@ -55,8 +55,10 @@ export async function closeElectron(
     if (timeout) clearTimeout(timeout);
   }
 
+  if (error === null) return { forced: false, error: null };
+
   const child = app.process();
-  if (error !== null && isRunning(child)) {
+  if (isRunning(child)) {
     child.kill('SIGKILL');
     await waitForExit(child, 15_000);
     return { forced: true, error };

@@ -280,8 +280,10 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
     }, { timeout: MODEL_TIMEOUT_MS, intervals: [2_000, 5_000, 15_000] }).toBe('ready');
     if (downloadProgressTimer) clearInterval(downloadProgressTimer);
     downloadProgressTimer = undefined;
-    await page.click('#studio-image-button');
-    await expect(imagePanel).toBeVisible();
+    if (!(await imagePanel.isVisible())) {
+      await page.click('#studio-image-button');
+      await expect(imagePanel).toBeVisible();
+    }
     await imagePanel.getByLabel('当前模型').selectOption(modelId);
     await expect(imagePanel.getByLabel('当前模型')).toHaveValue(modelId);
     await expect(page.locator('.image-model-ready')).toContainText(definition.displayName, {
@@ -467,11 +469,9 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
   } finally {
     if (downloadProgressTimer) clearInterval(downloadProgressTimer);
     if (vramTimer) clearInterval(vramTimer);
-    if (vramReadPromise) {
-      await vramReadPromise.catch((error: unknown) => {
-        console.error(`[real-image] ${modelId} final VRAM sample failed`, error);
-      });
-    }
+    await Promise.resolve(vramReadPromise).catch((error: unknown) => {
+      console.error(`[real-image] ${modelId} final VRAM sample failed`, error);
+    });
     if (app && app.process().exitCode === null && app.process().signalCode === null) {
       try {
         const closeOutcome = await closeElectron(app);
