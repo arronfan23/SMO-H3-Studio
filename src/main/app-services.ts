@@ -38,6 +38,7 @@ import {
   type ImageRuntimeInspectionContext,
 } from './media-components';
 import { ImageModelService } from './image-model-service';
+import { refreshComfyModelChoices } from './image-model-refresh';
 import { MediaAssetService } from './media-assets';
 import type { AudioConverter } from './audio-converter';
 import { RecordingService } from './recordings';
@@ -601,7 +602,9 @@ export async function createAppServices(
     const modelDirectory = activeEnvironmentPaths.modelDirectory;
     const generation = imageRuntimeGeneration;
     const requestId = ++latestImageRuntimeRequestId;
-    const objectInfo = await comfy!.objectInfo();
+    const objectInfo = operation === 'refresh'
+      ? await refreshComfyModelChoices(modelDirectory, () => comfy!.objectInfo())
+      : await comfy!.objectInfo();
     if (
       generation === imageRuntimeGeneration &&
       requestId === latestImageRuntimeRequestId &&
