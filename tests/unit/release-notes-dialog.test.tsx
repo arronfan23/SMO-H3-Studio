@@ -4,6 +4,12 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { ReleaseNotesDialog } from '../../src/renderer/ReleaseNotesDialog';
 import type { SmoApi } from '../../src/shared/ipc';
 
+const NOTES_0_7_0 = [
+  '新增 Qwen、Krea 2 与 Anima 多模型图像工作台，支持按需下载和官方来源校验。',
+  '支持提示词模板、1–20 张顺序批量、种子方式、收藏与精确参数复用。',
+  '作品支持真实下载、输出目录打开与模型安装后自动刷新。',
+];
+
 const NOTES_0_6_8 = [
   '长音频数字人支持锁定背景，选择无人物背景图后保持同一画面环境。',
   '按 6 秒分片进行人物抠像与合成，降低长视频的内存占用。',
@@ -56,6 +62,21 @@ afterEach(() => {
 });
 
 describe('ReleaseNotesDialog', () => {
+  test('shows all 0.7.0 multi-model workbench changes without generic or legacy notes', async () => {
+    mockVersion('0.7.0');
+    render(<ReleaseNotesDialog />);
+
+    const dialog = await screen.findByRole('dialog', { name: '更新内容' });
+    expect(dialog).toHaveTextContent('版本 0.7.0');
+    for (const note of NOTES_0_7_0) {
+      expect(dialog).toHaveTextContent(note);
+    }
+    expect(dialog).not.toHaveTextContent('优化了稳定性与使用体验');
+    for (const note of [...NOTES_0_6_8, ...NOTES_0_6_7, ...NOTES_0_6_6, ...NOTES_0_6_5]) {
+      expect(dialog).not.toHaveTextContent(note);
+    }
+  });
+
   test('shows all 0.6.8 locked background changes without generic or legacy notes', async () => {
     mockVersion('0.6.8');
     render(<ReleaseNotesDialog />);

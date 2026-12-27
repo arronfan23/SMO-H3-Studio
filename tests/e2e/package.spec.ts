@@ -901,9 +901,9 @@ test.describe('SMO.H3 Studio portable package', () => {
     const dialog = page!.getByRole('dialog', { name: '更新内容' });
     await expect(dialog).toBeVisible();
     await expect(dialog).toContainText(`版本 ${version}`);
-    await expect(dialog).toContainText('长音频数字人支持锁定背景');
-    await expect(dialog).toContainText('无人物背景图');
-    await expect(dialog).toContainText('6 秒分片');
+    await expect(dialog).toContainText('多模型图像工作台');
+    await expect(dialog).toContainText('按需下载和官方来源校验');
+    await expect(dialog).toContainText('1–20 张顺序批量');
     await expect(dialog).not.toContainText('优化了稳定性与使用体验');
     await expect(dialog).not.toContainText('exFAT 移动硬盘');
     await expect(dialog).not.toContainText('任意时长音频自动分段生成');
