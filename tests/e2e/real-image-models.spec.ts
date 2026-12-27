@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { once } from 'node:events';
 import { createReadStream } from 'node:fs';
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,6 +6,7 @@ import { basename, dirname, join } from 'node:path';
 import { expect, test, _electron as electron } from '@playwright/test';
 import type { ElectronApplication, Page, TestInfo } from '@playwright/test';
 import sharp from 'sharp';
+import { closeElectron } from '../fixtures/electron-cleanup';
 import type { EnvironmentConfig } from '../../src/shared/environment';
 import type { SmoApi } from '../../src/shared/ipc';
 import type { ImageModelDefinition, ImageModelId } from '../../src/shared/image-models';
@@ -32,6 +32,7 @@ const REQUIRED_RUNTIME_NODES = [
   'VedaSparseAttention',
   'QwenH3PromptLocal',
   'MiniMaxH3ReferenceToVideo',
+  'MiniMaxH3SparkAttentionSM120',
 ];
 
 interface SmoGlobal {
@@ -74,6 +75,20 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('Operation timed out')), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
 async function readJson(path: string): Promise<unknown> {
   const response = await fetch(new URL(path, COMFY_BASE_URL), {
     headers: { Accept: 'application/json' },
@@ -107,52 +122,6 @@ async function assertHealthyIdleComfy(requiredNodes: string[]): Promise<void> {
   };
   if (queue.queue_running.length > 0 || queue.queue_pending.length > 0) {
     throw new Error('ComfyUI must be healthy and idle before real model acceptance');
-  }
-}
-
-async function closeElectron(app: ElectronApplication): Promise<void> {
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  let timedOut = false;
-  try {
-    try {
-      await Promise.race([
-        app.close(),
-        new Promise<never>((_, reject) => {
-          timeout = setTimeout(() => {
-            timedOut = true;
-            reject(new Error('Electron close timed out'));
-          }, 60_000);
-        }),
-      ]);
-    } catch (error) {
-      if (timedOut) {
-        const child = app.process();
-        if (child.exitCode === null && child.signalCode === null) {
-          child.kill('SIGKILL');
-          let killTimeout: ReturnType<typeof setTimeout> | undefined;
-          try {
-            await Promise.race([
-              once(child, 'exit'),
-              new Promise<never>((_, reject) => {
-                killTimeout = setTimeout(
-                  () => reject(new Error('Forced Electron cleanup timed out')),
-                  15_000,
-                );
-              }),
-            ]);
-          } finally {
-            if (killTimeout) clearTimeout(killTimeout);
-          }
-        }
-        throw Object.assign(
-          new Error('Electron close timed out; forced process cleanup completed'),
-          { forced: true },
-        );
-      }
-      throw error;
-    }
-  } finally {
-    if (timeout) clearTimeout(timeout);
   }
 }
 
@@ -242,8 +211,11 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
   let work: Work | null = null;
   let completed = false;
   let failure: unknown;
+  let closeFailure: unknown;
+  let closeForced = false;
   let downloadProgressTimer: ReturnType<typeof setInterval> | undefined;
   let vramTimer: ReturnType<typeof setInterval> | undefined;
+  let vramReadPromise: Promise<void> | null = null;
 
   try {
     app = await electron.launch({
@@ -331,10 +303,9 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
     let peakVramMiB = baselineVramMiB;
     let generationVramSampleCount = 0;
     const vramSampleErrors: string[] = [];
-    let vramReadPromise: Promise<void> | null = null;
     const sampleVram = async (): Promise<void> => {
       try {
-        const current = usedVramMiB(await systemStats());
+        const current = usedVramMiB(await withTimeout(systemStats(), 10_000));
         generationVramSampleCount += 1;
         peakVramMiB = Math.max(peakVramMiB, current);
       } catch (error) {
@@ -442,7 +413,9 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
       throw error;
     });
     expect(uploadsRemaining).toEqual([]);
-    await closeElectron(app);
+    const closeOutcome = await closeElectron(app);
+    closeForced = closeOutcome.forced;
+    if (closeOutcome.error !== null) throw closeOutcome.error;
     app = undefined;
     const queue = await readJson('queue') as {
       queue_running: unknown[];
@@ -494,14 +467,18 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
   } finally {
     if (downloadProgressTimer) clearInterval(downloadProgressTimer);
     if (vramTimer) clearInterval(vramTimer);
-    let closeFailure: unknown;
-    let closeForced = false;
+    if (vramReadPromise) {
+      await vramReadPromise.catch((error: unknown) => {
+        console.error(`[real-image] ${modelId} final VRAM sample failed`, error);
+      });
+    }
     if (app && app.process().exitCode === null && app.process().signalCode === null) {
       try {
-        await closeElectron(app);
+        const closeOutcome = await closeElectron(app);
+        closeForced = closeOutcome.forced;
+        if (closeOutcome.error !== null) closeFailure = closeOutcome.error;
       } catch (error) {
         closeFailure = error;
-        closeForced = (error as { forced?: boolean }).forced === true;
         console.error(`[real-image] ${modelId} Electron close failed`, error);
       }
     }
