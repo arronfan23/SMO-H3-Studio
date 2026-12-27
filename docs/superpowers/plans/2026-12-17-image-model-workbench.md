@@ -524,16 +524,16 @@ git commit -m "Record real image model acceptance"
 
 | 模型 | 墙钟耗时 | 基线显存 | 峰值显存 | 增量 | 工作流 | 清理 |
 | --- | ---: | ---: | ---: | ---: | --- | --- |
-| Krea 2 Turbo（`588feaf955b08b9ac4723eeb751752ab045dba71`） | 21.072 秒 | 6,759.01 MiB | 14,487.15 MiB | 7,728.14 MiB | `krea2-turbo.json` | 输出与上传已删除 |
-| Anima Turbo v1.2b（`1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101`） | 6.064 秒 | 14,182.27 MiB | 14,191.96 MiB | 9.69 MiB | `anima-turbo.json` | 输出与上传已删除 |
+| Krea 2 Turbo（`588feaf955b08b9ac4723eeb751752ab045dba71`） | 21.055 秒 | 6,759.01 MiB | 14,483.79 MiB | 7,724.78 MiB | `krea2-turbo.json` | 输出与上传已删除 |
+| Anima Turbo v1.2b（`1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101`） | 6.082 秒 | 14,067.56 MiB | 14,067.56 MiB | 0.00 MiB | `anima-turbo.json` | 输出与上传已删除 |
 
-显存使用 250ms 间隔轮询 `system_stats`。增量只表示本次采样窗口相对基线的变化，不代表模型总占用；Anima 运行时已有较高基线。
+显存使用 250ms 间隔轮询 `system_stats`，Krea 与 Anima 分别获得 82、24 个有效样本，采样错误均为零。增量只表示本次采样窗口相对基线的变化，不代表模型总占用；Anima 运行时已有较高基线。
 
 证据文件：
 
-- Krea：`G:\SMO-H3-Verification\real-image-models\krea2-turbo-1798334437150\result.json`，work `d095627d-832e-4be0-8d28-800723d0a0f5`。
-- Anima：`G:\SMO-H3-Verification\real-image-models\anima-turbo-1798334672531\result.json`，work `d1116aad-846e-4dce-8e7e-ec39487fa7c4`。
+- Krea：`G:\SMO-H3-Verification\real-image-models\krea2-turbo-1798337367252\result.json`，work `ff9fb70b-8f65-41e3-9b3e-eb228446a2df`。
+- Anima：`G:\SMO-H3-Verification\real-image-models\anima-turbo-1798337443717\result.json`，work `2f6f76a7-6cf9-40b1-b926-6c5fa2727b1f`。
 
-最终两个队列均为空，ComfyUI 健康，既有实例未停止，模型和旧作品未删除。真实生成后的输出与上传清理均已确认。最终完整单元测试为 3467 通过、1 跳过，Studio E2E 32/32，typecheck 通过；未设置 `SMO_REAL_IMAGE_MODELS` 时两个真实用例均 SKIPPED。
+最终两个队列均为空，ComfyUI 健康，既有实例未停止，模型和旧作品未删除。真实生成后的输出与上传清理均已确认。最终完整单元测试为 3467 通过、1 跳过，Studio E2E 32/32，typecheck 通过；未设置 `SMO_REAL_IMAGE_MODELS` 时两个真实用例均 SKIPPED。加强健康前置、显存样本、VAE、history 与失败证据断言后，两个真实用例再次 2/2 PASS。
 
 过程中发现并修复了下载后 ComfyUI 模型列表未刷新问题（`884579d341456916e5606421111e1c167e87c619`）。首次 Krea 运行还遇到 Windows 提交内存不足，释放其他高内存进程后重新执行通过；这些早期失败没有作为成功结果记录。

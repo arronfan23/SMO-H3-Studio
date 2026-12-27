@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { expect, test, _electron as electron } from '@playwright/test';
@@ -23,6 +23,7 @@ const EVIDENCE_ROOT = process.env.SMO_REAL_IMAGE_EVIDENCE ??
   'G:\\SMO-H3-Verification\\real-image-models';
 const MODEL_TIMEOUT_MS = 4 * 60 * 60_000;
 const GENERATION_TIMEOUT_MS = 60 * 60_000;
+const TEST_TIMEOUT_MS = 6 * 60 * 60_000;
 
 interface SmoGlobal {
   smo: SmoApi;
@@ -55,6 +56,12 @@ interface ModelVerification {
   uploadsRemaining: string[];
   queue: unknown;
   healthyAfter: boolean;
+  vramSampleCount: number;
+  vramSampleErrors: string[];
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 async function readJson(path: string): Promise<unknown> {
@@ -72,7 +79,39 @@ async function systemStats(): Promise<SystemStats> {
 function usedVramMiB(stats: SystemStats): number {
   const device = stats.devices[0];
   if (!device) throw new Error('ComfyUI did not report a CUDA device');
-  return (device.vram_total - device.vram_free) / (1024 * 1024);
+  const used = (device.vram_total - device.vram_free) / (1024 * 1024);
+  if (!Number.isFinite(used)) throw new Error('ComfyUI returned invalid VRAM data');
+  return used;
+}
+
+async function assertHealthyIdleComfy(requiredNodes: string[]): Promise<void> {
+  await systemStats();
+  const objectInfo = await readJson('object_info') as Record<string, unknown>;
+  const missingNodes = requiredNodes.filter((node) => !Object.hasOwn(objectInfo, node));
+  if (missingNodes.length > 0) {
+    throw new Error(`ComfyUI is missing required nodes: ${missingNodes.join(', ')}`);
+  }
+  const queue = await readJson('queue') as {
+    queue_running: unknown[];
+    queue_pending: unknown[];
+  };
+  if (queue.queue_running.length > 0 || queue.queue_pending.length > 0) {
+    throw new Error('ComfyUI must be healthy and idle before real model acceptance');
+  }
+}
+
+async function closeElectron(app: ElectronApplication): Promise<void> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      app.close(),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('Electron close timed out')), 60_000);
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
 }
 
 async function sha256(path: string): Promise<string> {
@@ -141,6 +180,7 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
     'utf8',
   )) as Record<'krea2-turbo' | 'anima-turbo', ImageModelDefinition>;
   const definition = manifest[modelId as 'krea2-turbo' | 'anima-turbo'];
+  await assertHealthyIdleComfy(definition.requiredNodes);
   const root = await mkdtemp(join(tmpdir(), `smo-real-${modelId}-`));
   const dataDirectory = join(root, 'data');
   const userDataDirectory = join(root, 'user');
@@ -156,6 +196,7 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
   let page: Page | undefined;
   let work: Work | null = null;
   let completed = false;
+  let failure: unknown;
   let downloadProgressTimer: ReturnType<typeof setInterval> | undefined;
   let vramTimer: ReturnType<typeof setInterval> | undefined;
 
@@ -243,18 +284,30 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
 
     const baselineVramMiB = usedVramMiB(await systemStats());
     let peakVramMiB = baselineVramMiB;
-    let vramReadPending = false;
+    let generationVramSampleCount = 0;
+    const vramSampleErrors: string[] = [];
+    let vramReadPromise: Promise<void> | null = null;
+    const sampleVram = async (): Promise<void> => {
+      try {
+        const current = usedVramMiB(await systemStats());
+        generationVramSampleCount += 1;
+        peakVramMiB = Math.max(peakVramMiB, current);
+      } catch (error) {
+        vramSampleErrors.push(errorMessage(error));
+      }
+    };
     vramTimer = setInterval(() => {
-      if (vramReadPending) return;
-      vramReadPending = true;
-      void systemStats().then((stats) => {
-        peakVramMiB = Math.max(peakVramMiB, usedVramMiB(stats));
-      }).catch(() => undefined).finally(() => {
-        vramReadPending = false;
+      if (vramReadPromise) return;
+      vramReadPromise = sampleVram().finally(() => {
+        vramReadPromise = null;
       });
     }, 250);
 
+    await assertHealthyIdleComfy(definition.requiredNodes);
     const startedAt = Date.now();
+    vramReadPromise = sampleVram().finally(() => {
+      vramReadPromise = null;
+    });
     const request: ImageGenerationRequest = {
       mode: 'image',
       modelId,
@@ -279,6 +332,9 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
     }, { timeout: GENERATION_TIMEOUT_MS, intervals: [1_000, 5_000, 15_000] }).toBe('done');
     if (vramTimer) clearInterval(vramTimer);
     vramTimer = undefined;
+    await vramReadPromise;
+    expect(generationVramSampleCount).toBeGreaterThan(0);
+    expect(Number.isFinite(peakVramMiB)).toBe(true);
     const elapsedMs = Date.now() - startedAt;
     work = await readWork(page, workId);
     expect(work?.outputPath).toBeTruthy();
@@ -311,6 +367,7 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
         clip_name: basename(definition.files[1].path),
         type: 'krea2',
       });
+      expect(graph['12'].inputs.vae_name).toBe(basename(definition.files[2].path));
       expect(graph['3'].inputs).toMatchObject({ seed: 20261217, steps: 8 });
       expect(graph['5'].inputs).toMatchObject({ width: 512, height: 512, batch_size: 1 });
       expect(graph['14'].class_type).toBe('SaveImageAdvanced');
@@ -320,6 +377,7 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
         clip_name: basename(definition.files[1].path),
         type: 'stable_diffusion',
       });
+      expect(graph['72'].inputs.vae_name).toBe(basename(definition.files[2].path));
       expect(graph['76'].inputs).toMatchObject({ seed: 20261217, steps: 8 });
       expect(graph['74'].inputs).toMatchObject({ width: 512, height: 512, batch_size: 1 });
       expect(graph['79'].class_type).toBe('SaveImageAdvanced');
@@ -336,7 +394,7 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
       throw error;
     });
     expect(uploadsRemaining).toEqual([]);
-    await app.close();
+    await closeElectron(app);
     app = undefined;
     const queue = await readJson('queue') as {
       queue_running: unknown[];
@@ -365,6 +423,8 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
       uploadsRemaining,
       queue,
       healthyAfter: true,
+      vramSampleCount: generationVramSampleCount,
+      vramSampleErrors,
     };
     const evidencePath = join(evidenceDirectory, 'result.json');
     await writeFile(evidencePath, `${JSON.stringify(evidence, null, 2)}\n`, 'utf8');
@@ -379,25 +439,68 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
       peakVramMiB,
       evidencePath,
     })}`);
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
     if (downloadProgressTimer) clearInterval(downloadProgressTimer);
     if (vramTimer) clearInterval(vramTimer);
-    await app?.close();
-    await rm(root, { recursive: true, force: true }).catch(() => undefined);
-    if (!completed && work?.outputPath) {
-      console.error(`[real-image] ${modelId} failed; output retained at ${work.outputPath}`);
+    let closeFailure: unknown;
+    if (app) {
+      try {
+        await closeElectron(app);
+      } catch (error) {
+        closeFailure = error;
+        console.error(`[real-image] ${modelId} Electron close failed`, error);
+      }
     }
+    if (!completed) {
+      const outputDeleted = work?.outputPath
+        ? await stat(work.outputPath).then(() => false).catch((error: unknown) => {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+            return null;
+          })
+        : null;
+      let evidenceCopyError: string | null = null;
+      try {
+        await cp(root, join(evidenceDirectory, 'app-data'), { recursive: true });
+      } catch (error) {
+        evidenceCopyError = errorMessage(error);
+      }
+      const failureEvidence = {
+        modelId,
+        error: errorMessage(failure),
+        closeError: closeFailure === undefined ? null : errorMessage(closeFailure),
+        workId: work?.id ?? null,
+        outputPath: work?.outputPath ?? null,
+        outputDeleted,
+        evidenceCopyError,
+      };
+      await writeFile(
+        join(evidenceDirectory, 'failure.json'),
+        `${JSON.stringify(failureEvidence, null, 2)}\n`,
+        'utf8',
+      );
+      if (work?.outputPath && outputDeleted === false) {
+        console.error(`[real-image] ${modelId} failed; output retained at ${work.outputPath}`);
+      } else {
+        console.error(`[real-image] ${modelId} failed; no retained output file`);
+      }
+    }
+    await rm(root, { recursive: true, force: true }).catch((error: unknown) => {
+      console.error(`[real-image] ${modelId} temporary cleanup failed`, error);
+    });
   }
 }
 
 test.skip(!ENABLED, 'Set SMO_REAL_IMAGE_MODELS=1 after explicit download approval.');
 
 test('real Krea 2 Turbo download and 512px generation', async ({}, testInfo) => {
-  test.setTimeout(MODEL_TIMEOUT_MS);
+  test.setTimeout(TEST_TIMEOUT_MS);
   await verifyModel('krea2-turbo', testInfo);
 });
 
 test('real Anima Turbo download and 512px generation', async ({}, testInfo) => {
-  test.setTimeout(MODEL_TIMEOUT_MS);
+  test.setTimeout(TEST_TIMEOUT_MS);
   await verifyModel('anima-turbo', testInfo);
 });
