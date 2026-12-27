@@ -505,7 +505,7 @@ npx playwright test --config playwright.real.config.ts tests/e2e/real-image-mode
 Remove-Item Env:SMO_REAL_IMAGE_MODELS
 ```
 
-预期：两个模型各生成一张 512×512 非空 PNG，history 中分别是 `krea2-turbo.json` 与 `anima-turbo.json`，作品可预览，测试输出删除，ComfyUI 最终健康且队列空闲。失败时保留日志和本次测试输出用于诊断，不删除模型或其他作品。
+预期：两个模型各生成一张 512×512 非空 PNG，`Work.metadata.workflowVersion` 分别为 `krea2-turbo.json` 与 `anima-turbo.json`，作品可预览，测试输出删除，ComfyUI 最终健康且队列空闲。失败时保留日志和本次测试输出用于诊断，不删除模型或其他作品。
 
 - [x] **步骤 4：把实际结果写入本计划并提交**
 
@@ -518,9 +518,9 @@ git commit -m "Record real image model acceptance"
 
 ### 真实验收结果（2026-12-27）
 
-**结论：PASS。** 验收时代码 HEAD 为 `884579d341`，真实测试脚本与本记录由后续提交加入。环境为 Windows、RTX 5080 16GB、ComfyUI 0.38.0。两个模型均从注册表中的官方固定 revision 下载，未使用镜像；全部文件的字节数与 SHA256 均独立复核一致。
+**结论：PASS。** 验收时代码 HEAD 为 `884579d341456916e5606421111e1c167e87c619`，真实测试脚本与本记录由后续提交加入。环境为 Windows、RTX 5080 16GB、ComfyUI 0.38.0。两个模型均从注册表中的官方固定 revision 下载，未使用镜像；全部文件的字节数与 SHA256 均独立复核一致。
 
-共同参数：512×512、8 步、seed `20261217`、单张批次。两个 history 均确认了实际 UNET、CLIP 类型、采样参数、输出节点和 `workflowVersion`。作品均在真实 Electron 的“我的作品”中成功预览，PNG 像素检查非空白。
+共同参数：512×512、8 步、seed `20261217`、单张批次。两个 history 均确认了实际 UNET、CLIP 文件与类型、采样参数、latent `batch_size=1` 和输出节点；`Work.metadata` 均确认了 `modelId` 与 `workflowVersion`。作品均在真实 Electron 的“我的作品”中成功预览，PNG 像素检查非空白。
 
 | 模型 | 墙钟耗时 | 基线显存 | 峰值显存 | 增量 | 工作流 | 清理 |
 | --- | ---: | ---: | ---: | ---: | --- | --- |
@@ -536,4 +536,4 @@ git commit -m "Record real image model acceptance"
 
 最终两个队列均为空，ComfyUI 健康，既有实例未停止，模型和旧作品未删除。真实生成后的输出与上传清理均已确认。最终完整单元测试为 3467 通过、1 跳过，Studio E2E 32/32，typecheck 通过；未设置 `SMO_REAL_IMAGE_MODELS` 时两个真实用例均 SKIPPED。
 
-过程中发现并修复了下载后 ComfyUI 模型列表未刷新问题（`884579d341`）。首次 Krea 运行还遇到 Windows 提交内存不足，释放其他高内存进程后重新执行通过；这些早期失败没有作为成功结果记录。
+过程中发现并修复了下载后 ComfyUI 模型列表未刷新问题（`884579d341456916e5606421111e1c167e87c619`）。首次 Krea 运行还遇到 Windows 提交内存不足，释放其他高内存进程后重新执行通过；这些早期失败没有作为成功结果记录。

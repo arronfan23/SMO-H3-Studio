@@ -307,26 +307,43 @@ async function verifyModel(modelId: ImageModelId, testInfo: TestInfo): Promise<v
     const graph = historyGraph(historyValue, promptId);
     if (modelId === 'krea2-turbo') {
       expect(graph['10'].inputs.unet_name).toBe(basename(definition.files[0].path));
-      expect(graph['11'].inputs.type).toBe('krea2');
+      expect(graph['11'].inputs).toMatchObject({
+        clip_name: basename(definition.files[1].path),
+        type: 'krea2',
+      });
       expect(graph['3'].inputs).toMatchObject({ seed: 20261217, steps: 8 });
-      expect(graph['5'].inputs).toMatchObject({ width: 512, height: 512 });
+      expect(graph['5'].inputs).toMatchObject({ width: 512, height: 512, batch_size: 1 });
       expect(graph['14'].class_type).toBe('SaveImageAdvanced');
     } else {
       expect(graph['78'].inputs.unet_name).toBe(basename(definition.files[0].path));
-      expect(graph['71'].inputs.type).toBe('stable_diffusion');
+      expect(graph['71'].inputs).toMatchObject({
+        clip_name: basename(definition.files[1].path),
+        type: 'stable_diffusion',
+      });
       expect(graph['76'].inputs).toMatchObject({ seed: 20261217, steps: 8 });
-      expect(graph['74'].inputs).toMatchObject({ width: 512, height: 512 });
+      expect(graph['74'].inputs).toMatchObject({ width: 512, height: 512, batch_size: 1 });
       expect(graph['79'].class_type).toBe('SaveImageAdvanced');
     }
 
     await page.evaluate((id) => (window as unknown as SmoGlobal).smo.works.delete(id), workId);
-    expect(await stat(outputPath).catch(() => null)).toBeNull();
-    const uploadsRemaining = await readdir(uploadsDirectory).catch(() => [] as string[]);
+    const deletedOutput = await stat(outputPath).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    });
+    expect(deletedOutput).toBeNull();
+    const uploadsRemaining = await readdir(uploadsDirectory).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [] as string[];
+      throw error;
+    });
     expect(uploadsRemaining).toEqual([]);
     await app.close();
     app = undefined;
-    const queue = await readJson('queue');
-    expect(JSON.stringify(queue)).not.toContain(promptId);
+    const queue = await readJson('queue') as {
+      queue_running: unknown[];
+      queue_pending: unknown[];
+    };
+    expect(queue.queue_running).toEqual([]);
+    expect(queue.queue_pending).toEqual([]);
     expect((await systemStats()).devices.length).toBeGreaterThan(0);
 
     const evidence: ModelVerification = {
