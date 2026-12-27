@@ -8,7 +8,7 @@ import { errorMessage } from './ui';
 
 const POLL_INTERVAL_MS = 750;
 
-type EnvironmentOperation = 'detect' | 'start' | 'retry';
+type EnvironmentOperation = 'detect' | 'start' | 'retry' | 'import';
 
 export function isCancellationError(error: unknown): boolean {
   if (
@@ -35,7 +35,8 @@ export function useEnvironment() {
   const [state, setState] = useState<EnvironmentState | null>(null);
   const [profile, setProfile] = useState<EnvironmentProfile>('conservative');
   const [installRoot, setInstallRoot] = useState('');
-  const [pending, setPending] = useState(false);
+  const [pendingOperation, setPendingOperation] = useState<EnvironmentOperation | null>(null);
+  const pending = pendingOperation !== null;
   const [initializing, setInitializing] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -67,7 +68,7 @@ export function useEnvironment() {
   const execute = useCallback(
     async (
       operation: EnvironmentOperation,
-      action: () => Promise<EnvironmentState>,
+      action: () => Promise<EnvironmentState | null>,
     ): Promise<boolean> => {
       if (operationRef.current !== null || stateRef.current?.active) return false;
 
@@ -75,13 +76,13 @@ export function useEnvironment() {
       const generation = generationRef.current;
       operationRef.current = token;
       if (mountedRef.current) {
-        setPending(true);
+        setPendingOperation(operation);
         setError(null);
         setPollError(null);
       }
       try {
         const next = await action();
-        if (generation === generationRef.current) applyState(next);
+        if (next !== null && generation === generationRef.current) applyState(next);
         return true;
       } catch (caught) {
         if (
@@ -95,7 +96,7 @@ export function useEnvironment() {
       } finally {
         if (operationRef.current === token) operationRef.current = null;
         if (mountedRef.current && generation === generationRef.current) {
-          setPending(false);
+          setPendingOperation(null);
         }
       }
     },
@@ -124,6 +125,19 @@ export function useEnvironment() {
           installRoot: installRootRef.current,
         }),
       ),
+    [execute],
+  );
+  const importExisting = useCallback(
+    () =>
+      execute('import', async () => {
+        const profileId = profileRef.current;
+        const runtimeRoot = await window.smo.environment.selectExistingRoot();
+        if (runtimeRoot === null) return null;
+        return window.smo.environment.importExisting({
+          runtimeRoot,
+          profileId,
+        });
+      }),
     [execute],
   );
   const cancel = useCallback(
@@ -229,7 +243,8 @@ export function useEnvironment() {
   }, [readInitial]);
 
   useEffect(() => {
-    if (!state || (!state.active && !pending)) return;
+    // Import owns the inputs while its picker is open; other pending operations keep polling.
+    if (!state || (!state.active && (!pending || pendingOperation === 'import'))) return;
     let cancelled = false;
     let polling = false;
 
@@ -256,7 +271,7 @@ export function useEnvironment() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [applyState, pending, state]);
+  }, [applyState, pending, pendingOperation, state]);
 
   return {
     state,
@@ -271,6 +286,7 @@ export function useEnvironment() {
     detect,
     start,
     retry,
+    importExisting,
     cancel,
   };
 }

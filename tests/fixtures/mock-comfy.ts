@@ -7,6 +7,12 @@ import { dirname, join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { WebSocketServer, WebSocket } from 'ws';
+import {
+  H3_DECODER_TAIL_PADDING_FRAMES,
+  LONG_AUDIO_FINAL_TAIL_MS,
+  audioFrameExpression,
+  audioSegmentFrameCount,
+} from '../../src/main/long-audio-plan';
 
 const execFileAsync = promisify(execFile);
 
@@ -21,6 +27,10 @@ export interface ComfyMock {
   baseUrl: string;
   close: () => Promise<void>;
   failNext: () => void;
+  uploadedImages: Array<{
+    filename: string;
+    data: Buffer;
+  }>;
   submittedPromptIds: string[];
   submittedPrompts: Array<{
     promptId: string;
@@ -35,6 +45,8 @@ interface PromptRecord {
   status: 'pending' | 'running' | 'completed' | 'error' | 'interrupted' | 'deleted';
   errorMessage?: string;
   outputFilename?: string;
+  outputDurationSeconds: number;
+  outputFrameCount?: number;
   shouldFail: boolean;
 }
 
@@ -110,6 +122,8 @@ function parseMultipart(
 async function createSampleMp4(
   outputPath: string,
   ffmpegPath?: string,
+  durationSeconds = 1,
+  frameCount?: number,
 ): Promise<void> {
   await mkdir(dirname(outputPath), { recursive: true });
   if (!ffmpegPath) {
@@ -120,11 +134,14 @@ async function createSampleMp4(
     '-f',
     'lavfi',
     '-i',
-    'testsrc=duration=1:size=320x180:rate=24',
+    `testsrc=duration=${durationSeconds}:size=320x180:rate=24`,
     '-f',
     'lavfi',
     '-i',
-    'sine=frequency=1000:duration=1',
+    `sine=frequency=1000:duration=${durationSeconds}`,
+    ...(frameCount === undefined
+      ? []
+      : ['-frames:v', String(frameCount), '-t', String(durationSeconds)]),
     '-pix_fmt',
     'yuv420p',
     outputPath,
@@ -170,11 +187,46 @@ function outputPrefixFromPrompt(prompt: Record<string, unknown>): string {
   return 'SMO-H3/unknown';
 }
 
+function h3SegmentOutputTiming(
+  prompt: Record<string, unknown>,
+): { durationSeconds: number; frameCount: number } | null {
+  const segmentMatch = /\/segments\/segment-(\d+)$/.exec(
+    outputPrefixFromPrompt(prompt),
+  );
+  if (segmentMatch === null) return null;
+
+  const audioRange = prompt['85'] as { inputs?: Record<string, unknown> } | undefined;
+  const frameNode = prompt['71'] as { inputs?: Record<string, unknown> } | undefined;
+  const startSeconds = Number(audioRange?.inputs?.start_index);
+  const durationSeconds = Number(audioRange?.inputs?.duration);
+  const expression = frameNode?.inputs?.expression;
+  if (
+    !Number.isFinite(startSeconds) ||
+    !Number.isFinite(durationSeconds) ||
+    durationSeconds <= 0 ||
+    (expression !== audioFrameExpression(false) &&
+      expression !== audioFrameExpression(true))
+  ) {
+    throw new Error('Invalid long-audio segment timing in submitted prompt');
+  }
+  const includeFinalTail = expression === audioFrameExpression(true);
+  const targetFrameCount = audioSegmentFrameCount({
+    index: Number(segmentMatch[1]),
+    startMs: startSeconds * 1000,
+    durationMs: durationSeconds * 1000,
+    tailMs: includeFinalTail ? LONG_AUDIO_FINAL_TAIL_MS : 0,
+  });
+  const frameCount = targetFrameCount +
+    (includeFinalTail ? H3_DECODER_TAIL_PADDING_FRAMES : 0);
+  return { durationSeconds: frameCount / 24, frameCount };
+}
+
 export async function startComfyMock(options: ComfyMockOptions): Promise<ComfyMock> {
   const { outputDirectory, ffmpegPath, omitObjectInfoNodes = [] } = options;
   const records = new Map<string, PromptRecord>();
   const sockets = new Set<WebSocket>();
   const submittedPromptIds: string[] = [];
+  const uploadedImages: ComfyMock['uploadedImages'] = [];
   let activePromptId: string | null = null;
   let shouldFailNext = false;
   const submittedPrompts: ComfyMock['submittedPrompts'] = [];
@@ -206,6 +258,7 @@ export async function startComfyMock(options: ComfyMockOptions): Promise<ComfyMo
             'VedaSparseAttention': { input: { required: {} } },
             'QwenH3PromptLocal': { input: { required: {} } },
             'MiniMaxH3ReferenceToVideo': { input: { required: {} } },
+            'MiniMaxH3SparkAttentionSM120': { input: { required: {} } },
           };
           for (const node of omitObjectInfoNodes) {
             delete objectInfo[node];
@@ -226,6 +279,10 @@ export async function startComfyMock(options: ComfyMockOptions): Promise<ComfyMo
             sendJson(response, 400, { error: 'Missing image field' });
             return;
           }
+          uploadedImages.push({
+            filename: imagePart.filename,
+            data: Buffer.from(imagePart.data),
+          });
           sendJson(response, 200, {
             name: imagePart.filename,
             subfolder: '',
@@ -243,11 +300,14 @@ export async function startComfyMock(options: ComfyMockOptions): Promise<ComfyMo
           submittedPrompts.push({ promptId, prompt: parsed.prompt });
           const outputNode = outputNodeFromPrompt(parsed.prompt) ?? '180';
           const outputPrefix = outputPrefixFromPrompt(parsed.prompt);
+          const segmentTiming = h3SegmentOutputTiming(parsed.prompt);
           const record: PromptRecord = {
             promptId,
             outputNode,
             outputPrefix,
             status: 'pending',
+            outputDurationSeconds: segmentTiming?.durationSeconds ?? 1,
+            outputFrameCount: segmentTiming?.frameCount,
             shouldFail: shouldFailNext,
           };
           shouldFailNext = false;
@@ -424,7 +484,12 @@ export async function startComfyMock(options: ComfyMockOptions): Promise<ComfyMo
 
     const filename = `${record.promptId}.mp4`;
     const outputPath = join(outputDirectory, record.outputPrefix, filename);
-    await createSampleMp4(outputPath, ffmpegPath);
+    await createSampleMp4(
+      outputPath,
+      ffmpegPath,
+      record.outputDurationSeconds,
+      record.outputFrameCount,
+    );
     record.status = 'completed';
     record.outputFilename = filename;
     broadcastFinal(record);
@@ -477,6 +542,7 @@ export async function startComfyMock(options: ComfyMockOptions): Promise<ComfyMo
     failNext: () => {
       shouldFailNext = true;
     },
+    uploadedImages,
     submittedPromptIds,
     submittedPrompts,
   };

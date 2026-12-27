@@ -1,4 +1,21 @@
-import type { Work, WorkExecutionState, WorkProgress, WorkStage, WorkStatus } from '../shared/types';
+import type {
+  LongAudioPhase,
+  Work,
+  WorkExecutionState,
+  WorkProgress,
+  WorkStage,
+  WorkStatus,
+} from '../shared/types';
+
+export interface LongAudioExecutionState {
+  phase: LongAudioPhase;
+  currentSegment: number | null;
+  segmentCount: number;
+}
+
+export interface WorkExecutionView extends WorkExecutionState {
+  longAudio?: LongAudioExecutionState;
+}
 
 export const WORK_STATUS_TEXT: Record<WorkStatus, string> = {
   pending: '等待中（pending）',
@@ -11,7 +28,7 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Reads validated frame progress from persisted work metadata. */
+/** Reads validated frame or aggregate segment progress from persisted work metadata. */
 export function readWorkProgress(work: Work | null | undefined): WorkProgress | null {
   const progress = work?.metadata?.progress;
   if (progress === undefined || progress === null) {
@@ -39,12 +56,24 @@ const WORK_STAGES: readonly WorkStage[] = [
   'finalizing',
 ];
 
+const LONG_AUDIO_PHASES: readonly LongAudioPhase[] = [
+  'local-queued',
+  'uploading',
+  'backend-queued',
+  'executing',
+  'sampling',
+  'segment-finalizing',
+  'assembling',
+  'done',
+  'failed',
+];
+
 function isValidIsoTimestamp(value: unknown): value is string {
   return typeof value === 'string' && !Number.isNaN(Date.parse(value));
 }
 
 /** Reads a validated execution stage snapshot from persisted work metadata. */
-export function readWorkExecution(work: Work | null | undefined): WorkExecutionState | null {
+export function readWorkExecution(work: Work | null | undefined): WorkExecutionView | null {
   const execution = work?.metadata?.execution;
   if (execution === undefined || execution === null || typeof execution !== 'object') {
     return null;
@@ -66,9 +95,24 @@ export function readWorkExecution(work: Work | null | undefined): WorkExecutionS
   ) {
     return null;
   }
-  const state: WorkExecutionState = { stage: stage as WorkStage, updatedAt, lastProgressAt };
+  const state: WorkExecutionView = { stage: stage as WorkStage, updatedAt, lastProgressAt };
   if (queuePosition !== undefined) {
     state.queuePosition = queuePosition;
+  }
+  const longAudio = work?.metadata?.longAudio;
+  if (longAudio !== undefined && longAudio !== null) {
+    const { phase, currentSegment, plan } = longAudio;
+    if (
+      LONG_AUDIO_PHASES.includes(phase) &&
+      Number.isInteger(plan?.segmentCount) &&
+      plan.segmentCount > 0 &&
+      (currentSegment === null ||
+        (Number.isInteger(currentSegment) &&
+          currentSegment >= 0 &&
+          currentSegment < plan.segmentCount))
+    ) {
+      state.longAudio = { phase, currentSegment, segmentCount: plan.segmentCount };
+    }
   }
   return state;
 }

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { realpath, stat } from 'node:fs/promises';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import type { Protocol, ProtocolResponse } from 'electron';
 
@@ -22,6 +22,9 @@ const MEDIA_EXTENSIONS = new Set([
 export interface MediaRegistryOptions {
   avatarsDirectory: string;
   outputDirectory: string;
+  recordingsDirectory?: string;
+  assetsImagesDirectory?: string;
+  assetsAudioDirectory?: string;
 }
 
 export type MediaProtocolRegistrar = Pick<Protocol, 'registerFileProtocol'>;
@@ -49,7 +52,12 @@ export class MediaRegistry {
     this.roots = [
       options.avatarsDirectory,
       options.outputDirectory,
-    ].map((path) => resolve(path));
+      options.recordingsDirectory,
+      options.assetsImagesDirectory,
+      options.assetsAudioDirectory,
+    ]
+      .filter((path): path is string => path !== undefined)
+      .map((path) => resolve(path));
   }
 
   async authorizeSelectedFile(filePath: string): Promise<void> {
@@ -64,7 +72,8 @@ export class MediaRegistry {
 
   async isSelectedImage(filePath: string): Promise<boolean> {
     try {
-      return this.selectedImages.has(await this.realMediaFile(filePath));
+      const canonicalPath = await this.realMediaFile(filePath);
+      return this.selectedImages.has(canonicalPath) || (await this.isManaged(canonicalPath));
     } catch {
       return false;
     }
@@ -72,9 +81,20 @@ export class MediaRegistry {
 
   async isSelectedFile(filePath: string): Promise<boolean> {
     try {
-      return this.selectedFiles.has(await this.realMediaFile(filePath));
+      const canonicalPath = await this.realMediaFile(filePath);
+      return this.selectedFiles.has(canonicalPath) || (await this.isManaged(canonicalPath));
     } catch {
       return false;
+    }
+  }
+
+  revokeFile(filePath: string): void {
+    this.selectedFiles.delete(filePath);
+    this.selectedImages.delete(filePath);
+    const token = this.tokensByPath.get(filePath);
+    if (token !== undefined) {
+      this.tokensByPath.delete(filePath);
+      this.pathsByToken.delete(token);
     }
   }
 
@@ -140,6 +160,10 @@ export class MediaRegistry {
   private async isManaged(candidate: string): Promise<boolean> {
     for (const root of this.roots) {
       try {
+        const rootStats = await lstat(root);
+        if (!rootStats.isDirectory() || rootStats.isSymbolicLink()) {
+          continue;
+        }
         if (isWithin(await realpath(root), candidate)) {
           return true;
         }

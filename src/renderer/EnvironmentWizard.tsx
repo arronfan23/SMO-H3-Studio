@@ -1,4 +1,4 @@
-import { Play, RotateCcw, Search, XCircle } from 'lucide-react';
+import { FolderOpen, Play, RotateCcw, Search, XCircle } from 'lucide-react';
 import type {
   EnvironmentProfile,
   EnvironmentStage,
@@ -56,6 +56,7 @@ export function EnvironmentWizard({ environment }: EnvironmentWizardProps) {
     detect,
     start,
     retry,
+    importExisting,
     cancel,
   } = environment;
   const hardware = state?.hardware ?? null;
@@ -64,6 +65,16 @@ export function EnvironmentWizard({ environment }: EnvironmentWizardProps) {
   const currentStage = STAGES[stageIndex] ?? STAGES[0];
   const progress = state?.progress ?? { downloadedBytes: 0, totalBytes: 0 };
   const hasTotal = progress.totalBytes > 0;
+  const waitingForProgress = state?.active === true && !hasTotal;
+  const emptyProgressMessage = state?.active
+    ? state.stage === 'detect'
+      ? '正在检测硬件，暂未开始下载'
+      : state.stage === 'extract'
+        ? '正在准备运行时解压…'
+      : '正在准备环境配置…'
+    : state?.stage === 'select'
+      ? '检测完成，点击“开始安装”后开始下载'
+      : '尚未开始安装';
   const percentage = hasTotal
     ? Math.min(100, Math.floor((progress.downloadedBytes / progress.totalBytes) * 100))
     : 0;
@@ -76,6 +87,8 @@ export function EnvironmentWizard({ environment }: EnvironmentWizardProps) {
     !busy &&
     installRoot.trim().length > 0 &&
     (shouldRetry || (hardware !== null && isEnvironmentProfileAllowed(profile, hardware)));
+  const canImport =
+    !busy && hardware !== null && isEnvironmentProfileAllowed(profile, hardware);
 
   return (
     <div className="app-frame">
@@ -185,6 +198,15 @@ export function EnvironmentWizard({ environment }: EnvironmentWizardProps) {
                   <button
                     type="button"
                     className="button button-secondary"
+                    disabled={!canImport}
+                    onClick={() => void importExisting()}
+                  >
+                    <FolderOpen size={17} aria-hidden="true" />
+                    <span>使用已有环境</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-secondary"
                     disabled={busy || installRoot.trim().length === 0}
                     onClick={() => void detect()}
                   >
@@ -232,14 +254,14 @@ export function EnvironmentWizard({ environment }: EnvironmentWizardProps) {
                       <strong>{percentage}%</strong>
                     </>
                   ) : (
-                    <span>等待可计算的下载进度</span>
+                    <span>{emptyProgressMessage}</span>
                   )}
                 </div>
                 <progress
-                  className={hasTotal ? 'environment-progress' : 'environment-progress environment-progress-indeterminate'}
+                  className={waitingForProgress ? 'environment-progress environment-progress-indeterminate' : 'environment-progress'}
                   aria-label="安装进度"
                   max={hasTotal ? progress.totalBytes : 1}
-                  value={hasTotal ? progress.downloadedBytes : undefined}
+                  value={hasTotal ? progress.downloadedBytes : waitingForProgress ? undefined : 0}
                 />
                 <p className="environment-current-file">
                   {progress.currentFile ? `当前文件：${fileName(progress.currentFile)}` : '当前文件：—'}

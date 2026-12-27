@@ -84,7 +84,7 @@ describe('desktop shell manifest', () => {
       'test:e2e': 'npm run build && playwright test',
       typecheck: 'tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.renderer.json && tsc --noEmit -p tsconfig.e2e.json',
       assets: 'node scripts/prepare-brand.mjs && node scripts/build-workflows.mjs',
-      pack: 'npm run build && electron-builder --win portable',
+      pack: 'npm run build && electron-builder --win',
     });
   });
 
@@ -193,11 +193,44 @@ describe('desktop shell manifest', () => {
 });
 
 describe('electron-builder configuration', () => {
+  test('configures a customizable NSIS installer alongside the portable app', async () => {
+    const config = await readBuilderConfig();
+
+    expect(config.win?.target).toEqual(['nsis', 'portable']);
+    expect(config.nsis).toMatchObject({
+      oneClick: false,
+      perMachine: false,
+      allowToChangeInstallationDirectory: true,
+      createDesktopShortcut: true,
+      createStartMenuShortcut: true,
+      runAfterFinish: true,
+      deleteAppDataOnUninstall: false,
+      artifactName: 'SMO.H3-Studio-Setup-${version}.${ext}',
+    });
+  });
+
+  test('lets the builder configuration select both Windows targets', async () => {
+    const manifest = await readManifest();
+
+    expect(manifest.scripts.pack).toContain('electron-builder --win');
+    expect(manifest.scripts.pack).not.toContain('--win portable');
+  });
+
   test('uses release output without embedding runtime resources in app.asar', async () => {
     const config = await readBuilderConfig();
 
     expect(config.directories?.output).toBe('release');
-    expect(config.files).toEqual(['dist/**']);
+    expect(config.files).toContain('dist/**');
+    expect(config.files).toEqual(expect.arrayContaining([
+      '!**/test/**',
+      '!**/tests/**',
+      '!**/__tests__/**',
+      '!**/test-results/**',
+      '!**/playwright-report/**',
+      '!**/__pycache__/**',
+      '!**/.worktrees/**',
+      '!**/.venv/**',
+    ]));
   });
 
   test('externalizes brand, workflow, and skill resources', async () => {

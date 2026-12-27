@@ -1,0 +1,109 @@
+{
+  "krea2-turbo": {
+    "displayName": "Krea 2 Turbo",
+    "version": "2 Turbo",
+    "purpose": "Fast general-purpose text-to-image generation",
+    "tags": ["text-to-image", "turbo", "fp8"],
+    "family": "krea",
+    "source": "Comfy-Org/Krea-2",
+    "sourceUrl": "https://huggingface.co/Comfy-Org/Krea-2/tree/588feaf955b08b9ac4723eeb751752ab045dba71",
+    "license": "krea-2-community-license",
+    "licenseUrl": "https://huggingface.co/Comfy-Org/Krea-2/blob/588feaf955b08b9ac4723eeb751752ab045dba71/README.md",
+    "licenseNotes": "Review the Krea 2 Community License; download availability does not imply unrestricted commercial use.",
+    "revision": "588feaf955b08b9ac4723eeb751752ab045dba71",
+    "totalBytes": 18638004998,
+    "recommendedVramGiB": 16,
+    "requiredNodes": [
+      "UNETLoader",
+      "CLIPLoader",
+      "VAELoader",
+      "CLIPTextEncode",
+      "ConditioningZeroOut",
+      "EmptyLatentImage",
+      "KSampler",
+      "VAEDecode",
+      "SaveImageAdvanced"
+    ],
+    "workflowFile": "krea2-turbo.json",
+    "defaultSteps": 8,
+    "minSteps": 1,
+    "maxSteps": 100,
+    "runtimeSupported": true,
+    "files": [
+      {
+        "url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/588feaf955b08b9ac4723eeb751752ab045dba71/diffusion_models/krea2_turbo_fp8_scaled.safetensors",
+        "path": "diffusion_models/krea2_turbo_fp8_scaled.safetensors",
+        "size": 13141730784,
+        "sha256": "eb4dd8c612cfd10f64f25b057e6e6bbcb5737c94a7372177e456dbf7579502f1",
+        "source": "Comfy-Org/Krea-2"
+      },
+      {
+        "url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/588feaf955b08b9ac4723eeb751752ab045dba71/text_encoders/qwen3vl_4b_fp8_scaled.safetensors",
+        "path": "text_encoders/qwen3vl_4b_fp8_scaled.safetensors",
+        "size": 5242467968,
+        "sha256": "54bd5144df0bbc25dd6ccadfcb826b521445a1b06ae5a42570bdd2974ca87094",
+        "source": "Comfy-Org/Krea-2"
+      },
+      {
+        "url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/588feaf955b08b9ac4723eeb751752ab045dba71/vae/qwen_image_vae.safetensors",
+        "path": "vae/qwen_image_vae.safetensors",
+        "size": 253806246,
+        "sha256": "a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f",
+        "source": "Comfy-Org/Krea-2"
+      }
+    ]
+  },
+  "anima-turbo": {
+    "displayName": "Anima Turbo",
+    "version": "1.2b Turbo",
+    "purpose": "Fast anime and illustration text-to-image generation",
+    "tags": ["text-to-image", "anime", "turbo"],
+    "family": "anima",
+    "source": "circlestone-labs/Anima",
+    "sourceUrl": "https://huggingface.co/circlestone-labs/Anima/tree/1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101",
+    "license": "circlestone-labs-non-commercial-license",
+    "licenseUrl": "https://huggingface.co/circlestone-labs/Anima/blob/1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101/README.md",
+    "licenseNotes": "Non-commercial Circlestone Labs license; the official model card also declares applicable NVIDIA Open Model License Agreement terms.",
+    "revision": "1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101",
+    "totalBytes": 5628171998,
+    "recommendedVramGiB": 8,
+    "requiredNodes": [
+      "UNETLoader",
+      "CLIPLoader",
+      "VAELoader",
+      "CLIPTextEncode",
+      "EmptyLatentImage",
+      "KSampler",
+      "VAEDecode",
+      "SaveImageAdvanced"
+    ],
+    "workflowFile": "anima-turbo.json",
+    "defaultSteps": 8,
+    "minSteps": 1,
+    "maxSteps": 100,
+    "runtimeSupported": true,
+    "files": [
+      {
+        "url": "https://huggingface.co/circlestone-labs/Anima/resolve/1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101/split_files/diffusion_models/anima-turbo-v1.2b.safetensors",
+        "path": "diffusion_models/anima-turbo-v1.2b.safetensors",
+        "size": 4182230656,
+        "sha256": "15e47432107d9786008f9f0e0825b84db65f5b1a83f9cb6bdae08bd612abc25e",
+        "source": "circlestone-labs/Anima"
+      },
+      {
+        "url": "https://huggingface.co/circlestone-labs/Anima/resolve/1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101/split_files/text_encoders/qwen_3_06b_base.safetensors",
+        "path": "text_encoders/qwen_3_06b_base.safetensors",
+        "size": 1192135096,
+        "sha256": "cd2a512003e2f9f3cd3c32a9c3573f820bb28c940f73c57b1ddaa983d9223eba",
+        "source": "circlestone-labs/Anima"
+      },
+      {
+        "url": "https://huggingface.co/circlestone-labs/Anima/resolve/1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101/split_files/vae/qwen_image_vae.safetensors",
+        "path": "vae/qwen_image_vae.safetensors",
+        "size": 253806246,
+        "sha256": "a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f",
+        "source": "circlestone-labs/Anima"
+      }
+    ]
+  }
+}

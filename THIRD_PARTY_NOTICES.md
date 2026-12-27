@@ -30,3 +30,10 @@
 | [Veda-Sparse/Minimax-H3-T2VA-Veda-8NFE-600Step-Preview](https://huggingface.co/Veda-Sparse/Minimax-H3-T2VA-Veda-8NFE-600Step-Preview) | `minimax_h3_t2va_veda_8nfe_600step_preview_fp8.safetensors` |
 
 除明确列出的发布方外，不对模型作者、转换者或量化者作额外归属推断。第三方发布方的文件不能称为 MiniMax 官方文件；模型是否允许使用或再分发，应以各发布方仓库中的许可证与说明为准。
+
+### 按需图像模型
+
+- Krea 2 Turbo：[Comfy-Org/Krea-2 固定 revision 模型卡](https://huggingface.co/Comfy-Org/Krea-2/blob/588feaf955b08b9ac4723eeb751752ab045dba71/README.md)中的 ComfyUI 重打包文件，模型卡声明 `krea-2-community-license`；许可证以[官方 Krea 2 Turbo 仓库的 LICENSE.pdf](https://huggingface.co/krea/Krea-2-Turbo/blob/main/LICENSE.pdf)为准。
+- Anima Turbo v1.2b：[circlestone-labs/Anima 固定 revision 模型卡](https://huggingface.co/circlestone-labs/Anima/blob/1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101/README.md)声明 `circlestone-labs-non-commercial-license`，并继承模型卡声明适用的 NVIDIA Open Model License Agreement 条款。官方说明允许生成图片商用，但把模型用于收费 API、付费平台或更大的商业化产品需要单独许可。
+
+“可在软件中按需下载”不代表模型权重可任意再分发或不受限制地商用。SMO.H3 Studio 安装包不附带这些权重；会员化或商业发布前必须重新核对对应模型及其衍生模型的许可，Anima 的嵌入式商业使用须先取得单独授权。

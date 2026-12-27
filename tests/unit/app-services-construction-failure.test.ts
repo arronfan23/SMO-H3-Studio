@@ -80,6 +80,7 @@ describe('createAppServices construction failure', () => {
         return {
           close: storeClose,
           listAvatars: vi.fn().mockReturnValue([]),
+          listPendingMediaAssetDeletions: vi.fn().mockReturnValue([]),
           addWork: vi.fn(),
           updateWork: vi.fn(),
           listWorks: vi.fn().mockReturnValue([]),
