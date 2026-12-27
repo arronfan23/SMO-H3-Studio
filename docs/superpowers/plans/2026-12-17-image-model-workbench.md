@@ -534,6 +534,6 @@ git commit -m "Record real image model acceptance"
 - Krea：`G:\SMO-H3-Verification\real-image-models\krea2-turbo-1798338385085\result.json`，work `940de60f-a136-4de4-bb9b-0868a84b57a8`。
 - Anima：`G:\SMO-H3-Verification\real-image-models\anima-turbo-1798338463395\result.json`，work `f6a63a26-b050-4c92-a46c-c963a81d8730`。
 
-最终两个队列均为空，ComfyUI 健康，既有实例未停止，模型和旧作品未删除。真实生成后的输出与上传清理均已确认。最终完整单元测试为 3467 通过、1 跳过，Studio E2E 32/32，typecheck 通过；未设置 `SMO_REAL_IMAGE_MODELS` 时两个真实用例均 SKIPPED。加强健康前置、显存样本、VAE、history 与失败证据断言后，两个真实用例再次 2/2 PASS。
+最终两个队列均为空，ComfyUI 健康，既有实例未停止，模型和旧作品未删除。真实生成后的输出与上传清理均已确认。最终完整单元测试为 3468 通过、1 跳过，Studio E2E 32/32，typecheck 通过；未设置 `SMO_REAL_IMAGE_MODELS` 时两个真实用例均 SKIPPED。加强健康前置、显存样本、VAE、history 与失败证据断言后，两个真实用例再次 2/2 PASS。
 
 过程中发现并修复了下载后 ComfyUI 模型列表未刷新问题（`884579d341456916e5606421111e1c167e87c619`）。首次 Krea 运行还遇到 Windows 提交内存不足，释放其他高内存进程后重新执行通过；这些早期失败没有作为成功结果记录。
